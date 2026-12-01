@@ -22,10 +22,7 @@
 
 // MOLA interfaces:
 #include <mola_kernel/id.h>  // INVALID_ID
-#if __has_include(<mola_kernel/interfaces/DiagnosticsProvider.h>)
 #include <mola_kernel/interfaces/DiagnosticsProvider.h>
-#define MOLA_HAS_DIAGNOSTICS_PROVIDER 1
-#endif
 #include <mola_kernel/interfaces/FrontEndBase.h>
 #include <mola_kernel/interfaces/LocalizationSourceBase.h>
 #include <mola_kernel/interfaces/MapServer.h>
@@ -36,77 +33,37 @@
 #include <mola_kernel/interfaces/ImuBiasSource.h>
 #define MOLA_LO_HAS_IMU_BIAS_SOURCE 1
 #endif
-#if __has_include(<mola_kernel/interfaces/SharedKeyframeMap.h>)
 #include <mola_kernel/interfaces/SharedKeyframeMap.h>
-#define MOLA_HAS_SHARED_KEYFRAME_MAP_SINK 1
-#endif
-#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK) && \
-  __has_include(<mola_kernel/interfaces/LocalMapCorrectionSource.h>)
+#if __has_include(<mola_kernel/interfaces/LocalMapCorrectionSource.h>)
 #include <mola_kernel/interfaces/LocalMapCorrectionSource.h>
 /** Feature macro: the local map can be rebuilt from the corrected keyframes of
  *  a mola::LocalMapCorrectionSource (e.g. a global mapper with loop closures). */
 #define MOLA_LO_HAS_LOCAL_MAP_REBUILD 1
 #endif
-#if __has_include(<mola_kernel/interfaces/TransformTreeSource.h>)
 #include <mola_kernel/interfaces/TransformTreeSource.h>
-/** Feature macro: mola_kernel provides mola::TransformTreeSource, enabling
- *  the optional /tf tree visualization. */
-#define MOLA_HAS_TRANSFORM_TREE_SOURCE 1
-#endif
 #include <mola_kernel/version.h>
 
 // Other packages:
 #include <mola_imu_preintegration/ImuInitialCalibrator.h>
-#if __has_include(<mola_imu_preintegration/MapGravityEstimator.h>)
 #include <mola_imu_preintegration/MapGravityEstimator.h>
-/** Feature macro: mola_imu_preintegration provides mola::imu::MapGravityEstimator,
- *  used here to estimate the gravity direction IN THE MAP FRAME instead of
- *  freezing it from a single accelerometer average at the first keyframe. */
-#define MOLA_LO_HAS_MAP_GRAVITY_ESTIMATOR 1
-#endif
+#include <mola_lidar_odometry/AdaptiveDecimation.h>
 #include <mola_lidar_odometry/ImuScanSync.h>
 #include <mola_lidar_odometry/KeyframeAttachments.h>
 #include <mola_lidar_odometry/KeyframeDecider.h>
 #include <mola_lidar_odometry/MapFrameRelevel.h>
 #include <mola_lidar_odometry/PointTimeOutlierFilter.h>
 
-/** Feature macro: the one-off map-frame gauge change is available.
- *
- *  It needs three things at once, from three different packages, so it is
- *  gated on all of them rather than on this package alone: the local helpers
- *  here, SearchablePoseList::transform_left_multiply() from mola_pose_list
- *  (to carry the keyframe bookkeeping across the change) and
- *  NavStateFilter::transform_frame() from mola_kernel (to carry the estimator
- *  state). Against an older set the whole feature compiles out and enabling it
- *  at runtime stands down with a warning, which is deliberate: applying the
- *  rotation to only some of the state would leave the session inconsistent,
- *  which is worse than not applying it at all.
- */
-#if defined(MOLA_LO_HAS_MAP_FRAME_RELEVEL) &&            \
-  defined(MOLA_POSE_LIST_HAS_TRANSFORM_LEFT_MULTIPLY) && \
-  defined(MOLA_KERNEL_NAVSTATE_FILTER_HAS_TRANSFORM_FRAME)
-#define MOLA_LO_CAN_RELEVEL_MAP_FRAME 1
-#endif
-
 // MP2P_ICP
+#include <mp2p_icp/GravityPrior.h>
 #include <mp2p_icp/ICP.h>
 #include <mp2p_icp/Parameterizable.h>
 #include <mp2p_icp_filters/FilterBase.h>
 #include <mp2p_icp_filters/Generator.h>
 
-// The yaw-free, rank-2 gravity prior is only available in recent mp2p_icp
-// versions. Keep building against older ones, falling back at run time to the
-// legacy path that folds tilt into the SE(3) pose prior.
-#if defined(__has_include)
-#if __has_include(<mp2p_icp/GravityPrior.h>)
-#include <mp2p_icp/GravityPrior.h>
-#define MOLA_LO_HAS_MP2P_GRAVITY_PRIOR 1
-#endif
 // Learned registration covariance (optional, recent mp2p_icp only).
 #if __has_include(<mp2p_icp/LearnedCovarianceEstimator.h>)
 #include <mp2p_icp/LearnedCovarianceEstimator.h>
 #define MOLA_LO_HAS_MP2P_LEARNED_COVARIANCE 1
-#endif
 #endif
 
 // MRPT
@@ -127,6 +84,7 @@
 #include <cstdlib>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <map>
@@ -163,11 +121,8 @@ class LidarOdometry : public mola::FrontEndBase,
                       public mola::LocalizationSourceBase,
                       public mola::MapSourceBase,
                       public mola::MapServer,
-                      public mola::Relocalization
-#if MOLA_HAS_DIAGNOSTICS_PROVIDER
-,
+                      public mola::Relocalization,
                       public mola::DiagnosticsProvider
-#endif
 {
   DEFINE_MRPT_OBJECT(LidarOdometry, mola)
 
@@ -281,10 +236,29 @@ public:
      */
     bool use_imu_bias_source = true;
 
-    /** Minimum time (seconds) between scans for being attempted to be
-         * aligned. Scans faster than this rate will be just silently ignored.
-         */
-    double min_time_between_scans = 0.05;
+    /** Minimum time (seconds) between processed scans of the same sensor
+     *  label, in sensor time. Scans closer than this to the last processed
+     *  one are skipped before any costly stage. Also usable to process only
+     *  1 out of every N scans of a sensor running at F Hz, with a value of
+     *  (N - 0.5) / F, which tolerates up to half a period of stamp jitter.
+     */
+    double min_time_between_scans = 1e-3;
+
+    /** Adaptive scan decimation: skips LiDAR scans while the platform moves
+     *  little, and processes every scan when it moves more. See
+     *  mola::AdaptiveDecimation for the budgets. Keep max_time_gap well inside
+     *  the state estimators' velocity model window. It acts on top of
+     *  min_time_between_scans, and is ignored with several LiDARs (groups
+     *  must stay in step) or without gyro_rotation_prior (the rotation of a
+     *  skipped scan only reaches ICP through that prior). Off by default.
+     */
+    struct AdaptiveDecimation : public ::mola::AdaptiveDecimation::Budgets
+    {
+      bool enabled = false;
+
+      void initialize(const Yaml & cfg);
+    };
+    AdaptiveDecimation adaptive_decimation;
 
     // Low-pass filter alpha for the EMA of ESTIMATED_OBSERVATION_RADIUS, and
     // the absolute floor for that estimate. Both used to be named *_sensor_*
@@ -557,6 +531,15 @@ public:
       /// If show_localmap==true, how many frames to wait to update the visualization of the
       /// map, which is a costly operation.
       int map_update_decimation = 10;
+
+      /// Draw the local map in a 3D view of its own (a separate window, if
+      /// the visualizer has them), in this odometry's own frame, instead of
+      /// in the main view: with the vehicle and the last scan, and after each
+      /// local map rebuild (see MapUpdateOptions::rebuild_on_corrections)
+      /// the map as it was before it, tinted.
+      bool local_map_view = false;
+      /// In that view, show the local map before the last rebuild.
+      bool local_map_view_show_before_rebuild = true;
 
       bool gui_subwindow_starts_hidden = false;
 
@@ -973,6 +956,16 @@ public:
         /// After an ambiguous or failed search, wait this long (sensor time) to try again
         double retry_period = 2.0;  // [s]
 
+        /// Odometry source (CObservationRobotPose or CObservationOdometry,
+        /// exact sensor label) whose planar motion between the searched scan
+        /// and the end of the search is added to the found pose, for a vehicle
+        /// that moves while a long search runs. It must be a relative source
+        /// such as wheel odometry: the state estimator pose is no good, since
+        /// before localization it follows the absolute inputs (e.g. GNSS),
+        /// whose noise would be taken as motion. Empty (default) or "none":
+        /// the vehicle is assumed still during the search.
+        std::string motion_odometry_sensor_label;
+
         void initialize(const Yaml & c);
       };
       GlobalSearch global_search;
@@ -1266,7 +1259,7 @@ public:
      * default. */
     struct GyroRotationPrior
     {
-      bool enabled = true;
+      bool enabled = false;
       double sigma_deg = 0.05;
       double sigma_deg_per_s = 0.5;
       /// [s] A larger gap between gyroscope readings restarts the integration.
@@ -1358,6 +1351,31 @@ public:
      * Multi-thread safe to call.
      */
   mrpt::maps::CSimpleMap reconstructedMap() const;
+
+  /** Called by the odometry worker, under its state lock, for every scan
+   *  inserted into the local map, once that scan is done (local map and
+   *  simplemap updated): the scan's reference time, the vehicle pose, the
+   *  scan's whole cloud in the vehicle frame, and whether that cloud is
+   *  de-skewed (false when the pipeline has no early de-skew, e.g. twist
+   *  optimization without an IMU: the raw cloud is passed then).
+   *  For consumers of the registered scans, e.g. WallUpReader. Keep it quick
+   *  (hold the cloud pointer, process it elsewhere) and do not call back into
+   *  this object. Nothing in the odometry depends on it: an exception thrown
+   *  by it is logged and ignored.
+   */
+  using LocalMapScanCallback = std::function<void(
+    const mrpt::Clock::time_point &, const mrpt::poses::CPose3D &,
+    const mrpt::maps::CPointsMap::ConstPtr &, bool)>;
+
+  /** Sets, or clears with an empty function, the LocalMapScanCallback. */
+  void setLocalMapScanCallback(LocalMapScanCallback cb);
+
+  /** Whether the scans passed to the LocalMapScanCallback are de-skewed: the
+   *  pipeline has an early de-skew stage that compensates motion, and runs it
+   *  (not with twist optimization unless the de-skew uses the IMU). A
+   *  property of the configuration, known after initialize().
+   */
+  [[nodiscard]] bool localMapScansAreDeskewed() const;
 
   void saveEstimatedTrajectoryToFile() const;
   void saveReconstructedMapToFile() const;
@@ -1476,11 +1494,9 @@ private:
 
     mrpt::poses::CPose3D last_keyframe_pose;
     std::optional<mrpt::poses::CPose3DPDFGaussianInf> prior;
-#if defined(MOLA_LO_HAS_MP2P_GRAVITY_PRIOR)
     /// Yaw-free, rank-2 gravity observation (alternative to folding tilt into
     /// `prior`; see buildGravityPrior()). Only set when the rank-2 path is on.
     std::optional<mp2p_icp::GravityPrior> gravityPrior;
-#endif
     id_t global_id = mola::INVALID_ID;
     id_t local_id = mola::INVALID_ID;
     double time_since_last_keyframe = 0;
@@ -1576,7 +1592,6 @@ private:
     /// Protected by imu_state_mtx_.
     GravityEstimator gravity_estimator;
 
-#if defined(MOLA_LO_HAS_MAP_GRAVITY_ESTIMATOR)
     /// Online estimate of gravity in the MAP frame (plus IMU biases), used to
     /// replace the one-shot `gravity_calib_pitch_roll` capture when
     /// `imu_gravity_correction.map_gravity.enabled`.
@@ -1615,7 +1630,6 @@ private:
 
     /// Protected by imu_state_mtx_.
     MapGravityState map_gravity;
-#endif
 
     /// Gravity-derived (pitch, roll), in radians, captured at the time the first
     /// keyframe (map origin) was created. The IMU gravity estimator reports
@@ -1651,6 +1665,10 @@ private:
     /// Recent poses of the `deskew_odometry_sensor_label` source, keyed by
     /// timestamp [s]. Protected by imu_state_mtx_.
     std::map<double, mrpt::poses::CPose3D> deskew_odometry_poses;
+
+    /// Recent poses of the `global_search.motion_odometry_sensor_label` source,
+    /// keyed by timestamp [s]. Protected by imu_state_mtx_.
+    std::map<double, mrpt::poses::CPose3D> global_search_odometry_poses;
 
     /// Timestamp [s] of the previous scan, to estimate the sweep duration used
     /// with `deskew_odometry_sensor_label`. Protected by imu_state_mtx_.
@@ -1712,6 +1730,8 @@ private:
     /// True if last_lidar_pose is the motion model prediction, since the
     /// registration was not accepted:
     bool last_pose_from_prediction = false;
+    /// The last registration used the motion model's prediction.
+    bool last_motion_model_used = false;
     std::size_t last_icp_iterations = 0;
 
     std::optional<mrpt::Clock::time_point> first_ever_timestamp;
@@ -1734,14 +1754,11 @@ private:
     // navstate_fuse to merge pose estimates, IMU, odom, estimate twist.
     std::shared_ptr<mola::NavStateFilter> navstate_fuse;
 
-#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK)
     // Central-map backend (e.g. mola_mapper_3d) accepting keyframe-insertion
     // requests, if any is present in the running MOLA system. Detected the
     // same way as navstate_fuse, but optional: nullptr if none is found.
     std::shared_ptr<mola::SharedKeyframeMap> shared_keyframe_map_sink;
-#endif
 
-#if defined(MOLA_HAS_TRANSFORM_TREE_SOURCE)
     // Data source exposing a /tf tree (dataset reader or live ROS bridge), if
     // any is present in the running MOLA system. Optional: nullptr if none is
     // found, in which case the /tf tree visualization stays empty.
@@ -1749,7 +1766,6 @@ private:
     // subscribes to its localization and map), and owning it back would form a
     // reference cycle keeping both alive, and running, after the system ends.
     std::weak_ptr<mola::TransformTreeSource> transform_tree_source;
-#endif
 
     std::optional<NavState> last_motion_model_output;
 
@@ -1796,6 +1812,10 @@ private:
     /// Recent integrated gyroscope attitudes (Parameters::gyro_rotation_prior),
     /// cleared on a gap. Protected by imu_state_mtx_.
     std::deque<GyroAttitude> gyro_attitude;
+
+    /// Parameters::adaptive_decimation: motion since the last processed scan.
+    /// Only used by the LiDAR worker, with state_mtx_ held.
+    ::mola::AdaptiveDecimation adaptive_decimation;
 
     /// Run totals, reported once at shutdown. `registration_no_motion_model` is
     /// the one that had no aggregate before: the front end already logs a
@@ -2082,13 +2102,11 @@ private:
   /// Guarded by the wait-list mutex.
   std::map<std::string, ScanPeriodEstimate> lidar_scan_periods_;
 
-#if defined(MOLA_LO_HAS_MP2P_GRAVITY_PRIOR)
   /// Builds the yaw-free rank-2 gravity observation for the current scan from
   /// the accelerometer gravity estimate, expressed against the map-frame
   /// gravity direction captured at the map origin. nullopt if no reading yet.
   /// Caller must hold state_mtx_.
   [[nodiscard]] std::optional<mp2p_icp::GravityPrior> buildGravityPrior() const;
-#endif
 
   /// The gravity sigma [rad] actually applied this scan: the configured
   /// `imu_gravity_correction.sigma_deg`, optionally widened by the measured
@@ -2105,6 +2123,20 @@ private:
   /// from onNewObservation(), like onIMU(), so what a scan sees depends only on
   /// the input sequence.
   void onDeskewOdometry(const mrpt::obs::CObservation::ConstPtr & o);
+
+  /// Stores a pose of the `global_search.motion_odometry_sensor_label`
+  /// source. Called inline from onNewObservation(), like onDeskewOdometry().
+  void onGlobalSearchOdometry(const mrpt::obs::CObservation::ConstPtr & o);
+
+  /// A query of the global search odometry this close past either end of its
+  /// history takes that end's pose; and a history ending this much earlier
+  /// than the end of a search is reported. [s]
+  static constexpr double GLOBAL_SEARCH_ODOMETRY_MAX_GAP = 0.5;
+
+  /// Pose of the `global_search.motion_odometry_sensor_label` source at time
+  /// t [s], interpolated, or nullopt if it does not cover t. Caller must hold
+  /// imu_state_mtx_.
+  [[nodiscard]] std::optional<mrpt::poses::CPose3D> globalSearchOdometryAt(double t) const;
 
   /// Mean motion of the de-skew odometry source over an interval.
   struct DeskewOdometryTwist
@@ -2130,7 +2162,6 @@ private:
   /// express it in the map frame. Caller must hold state_mtx_.
   void captureMapOriginVerticality(const mrpt::poses::CPose3D & poseAtCapture);
 
-#if defined(MOLA_LO_HAS_MAP_GRAVITY_ESTIMATOR)
   /// Feeds one IMU observation into the map-gravity preintegrator, in the
   /// vehicle frame. Caller must hold state_mtx_.
   void accumulateImuForMapGravity(const mrpt::obs::CObservationIMU & imu);
@@ -2153,8 +2184,6 @@ private:
   /// reference and the map-gravity estimator. No-op if nothing is pending.
   /// Caller must hold state_mtx_ and NO other state mutex.
   void applyMapFrameRelevel();
-
-#endif
 
   /** The worker thread pool with 1 thread for processing saving lazy-load observations to disk */
   mutable mrpt::WorkerThreadsPool worker_disk_io_{
@@ -2189,6 +2218,39 @@ private:
   mrpt::WorkerThreadsPool worker_publish_local_map_{
     1, mrpt::WorkerThreadsPool::POLICY_DROP_OLD, "worker_pub_map"};
 
+  /** Draws the local map before each rebuild in the local map view. FIFO, so
+   *  the GUI checkbox tasks are never dropped; the rebuild tasks only draw the
+   *  newest pending map (before_rebuild_pending_). Its tasks use `*this`,
+   *  under the same lifetime rules as worker_viz_local_map_ above. */
+  mrpt::WorkerThreadsPool worker_viz_rebuild_{
+    0 /*started with the view*/, mrpt::WorkerThreadsPool::POLICY_FIFO, "worker_viz_rbld"};
+
+  /** Draws the last scan in the local map view. A pool of its own, as
+   *  worker_viz_local_map_: in worker_viz_, the next frame's task would drop it. */
+  mrpt::WorkerThreadsPool worker_viz_view_{
+    0 /*started with the view*/, mrpt::WorkerThreadsPool::POLICY_DROP_OLD, "worker_viz_view"};
+
+  /** The local map view (visualization.local_map_view): its name, set once in
+   *  internalBuildGUI() before local_map_view_active_ is raised. */
+  std::string local_map_view_name_;
+  std::atomic_bool local_map_view_active_{false};
+
+  /** The last "before the rebuild" rendering, shown again when re-enabled
+   *  from the GUI. Only used from worker_viz_rebuild_. */
+  mrpt::viz::CSetOfObjects::Ptr gl_local_map_before_rebuild_;
+
+  /** The newest replaced local map not drawn yet: each task draws only this
+   *  one, so slow renders never pile up behind frequent rebuilds. */
+  mp2p_icp::metric_map_t::Ptr before_rebuild_pending_;
+  /** Bumped by each clear: a task queued before it never takes a map
+   *  submitted after it, which is left for its own task. */
+  uint64_t before_rebuild_epoch_ = 0;
+  std::mutex before_rebuild_pending_mtx_;  //!< Protects the two above
+
+  /** Mirrors visualization.local_map_view_show_before_rebuild for the
+   *  rendering tasks, which read it when they run. */
+  std::atomic_bool local_map_view_show_before_{true};
+
   MethodState state_;
 
 #if defined(MOLA_LO_HAS_MP2P_LEARNED_COVARIANCE)
@@ -2207,7 +2269,6 @@ private:
   const MethodState & state() const { return state_; }
   MethodState stateCopy() const { return state_; }
 
-#ifdef MOLA_KERNEL_VIZ_HAS_METRICS
   /** Metric plot channels (mola_viz_imgui "Plots" menu); lazily registered
    *  from the first onLidarImpl() call, once visualizer_ is available.
    *  Guarded by the feature macro so this module still builds against an
@@ -2216,7 +2277,6 @@ private:
   MetricChannel::Ptr metric_icp_goodness_;
   MetricChannel::Ptr metric_onlidar_time_ms_;
   MetricChannel::Ptr metric_update_local_map_time_ms_;
-#endif
 
   // Accessing this struct in gui_ requires acquiring state_gui_mtx_
   struct StateUI
@@ -2330,6 +2390,8 @@ private:
   mutable std::mutex drop_stats_mtx_;
   mutable std::mutex state_flags_mtx_;
   mutable std::mutex state_mtx_;
+  /// Guarded by state_mtx_
+  LocalMapScanCallback local_map_scan_callback_;
 
   /// Guards the IMU-derived state, which the sensor-input thread appends to
   /// (pending_imu_, recent_imu_stamps) while the LiDAR worker thread consumes
@@ -2342,7 +2404,8 @@ private:
   ///
   /// Covers pending_imu_ and, in MethodState: imu_initializer,
   /// gravity_estimator, map_gravity, recent_imu_stamps, attach_sources,
-  /// recent_gnss_stamps, parameter_source (its variable map, the realize()
+  /// recent_gnss_stamps, deskew_odometry_poses, global_search_odometry_poses,
+  /// parameter_source (its variable map, the realize()
   /// "evaluated" flags, and localVelocityBuffer), and any *invocation* of
   /// obs_generators (which writes the velocity buffer and reads those flags).
   ///
@@ -2398,7 +2461,9 @@ private:
   /// Runs the pending global search for the initial pose with this
   /// (filtered) observation, whose reference time is scan_ref_time. Once
   /// localized, the found pose is carried to the newest sensor time with the
-  /// vehicle motion the state estimator observed during the search.
+  /// vehicle motion during the search measured by
+  /// `global_search.motion_odometry_sensor_label`, if set (else the vehicle is
+  /// assumed still).
   void doGlobalSearchForInitialPose(
     const mp2p_icp::metric_map_t & observation, const mrpt::Clock::time_point & scan_ref_time);
   MapServer::ReturnStatus map_load_impl(const std::string & path);
@@ -2556,6 +2621,21 @@ private:
   void dropInvalidInput(const CObservation & o, const InvalidInputError & e);
   std::atomic<std::size_t> invalid_input_count_{0};
 
+  /// Scans skipped by Parameters::min_time_between_scans since construction.
+  std::atomic<std::size_t> min_time_skipped_count_{0};
+
+  /// Scans skipped by Parameters::adaptive_decimation since construction.
+  std::atomic<std::size_t> adaptive_skipped_count_{0};
+  /// Why the others were processed, by reason, since construction. Protected
+  /// by state_mtx_.
+  std::map<std::string, std::size_t> adaptive_process_reasons_;
+
+  /// Parameters::adaptive_decimation: whether to skip this scan. Called with
+  /// state_mtx_ held, after the scan's IMU readings were consumed up to
+  /// `imuCoverageEndTime`.
+  bool adaptiveDecimationSkips(
+    const mrpt::obs::CObservation & obs, const std::optional<double> & imuCoverageEndTime);
+
   // Adaptive threshold method:
   void doUpdateAdaptiveThreshold();
 
@@ -2585,6 +2665,22 @@ private:
   /// that takes; the O(map size) render itself is enqueued on
   /// worker_viz_local_map_ (see local_map_content_mtx_).
   void updateVisualizationLocalMap();
+
+  /** The vehicle, the last scan and the camera of the local map view. */
+  void updateVisualizationLocalMapView(
+    const mrpt::maps::CPointsMap::Ptr & deskewedCloud,
+    const mrpt::viz::CSetOfObjects::Ptr & glVehicle,
+    std::vector<std::function<void()>> & updateTasks);
+
+  /** Draws a local map just replaced by a rebuild in the local map view, if
+   *  that is enabled (kept for the GUI checkbox). */
+  void showLocalMapBeforeRebuild(const mp2p_icp::metric_map_t::Ptr & oldMap, float pointSize);
+
+  /** Removes it, when the local map changes frame (see invalidateLocalMapRebuild()). */
+  void clearLocalMapBeforeRebuild();
+
+  /** Enqueues a task on a viz pool, unless shutting down (then it would throw). */
+  bool vizEnqueue(mrpt::WorkerThreadsPool & pool, std::function<void()> task);
   void updateVisualizationPath(std::vector<std::function<void()>> & updateTasks);
 
   /// Renders the /tf subtree below the configured root frame, as a child of
@@ -2688,10 +2784,8 @@ private:
 
   void onPublishDiagnostics();
 
-#if MOLA_HAS_DIAGNOSTICS_PROVIDER
   /// REP-107 structured diagnostics, collected by BridgeROS2 at ~1 Hz.
   void getDiagnostics(std::vector<mola::DiagnosticStatusMsg> & status) override;
-#endif
   void handleInitialLocalization();
   void handleInitialLocalizationStateEstimation();
   /// `stamp`: the time of initPose, if resetting the state estimator
@@ -2703,6 +2797,7 @@ private:
   bool isPipelineUsingIMU() const;
   /// Same as isPipelineUsingIMU(), but assumes state_mtx_ is already held by the caller.
   bool isPipelineUsingIMU_locked() const;
+  bool localMapScansAreDeskewed_locked() const;
   void sendLidarScanToProcessQueue(const CObservation::ConstPtr & o);
 
   /** Hands a LiDAR scan that is ready for processing (i.e. already has the IMU
@@ -2783,10 +2878,12 @@ private:
     const mp2p_icp::metric_map_t::Ptr & observation, const mrpt::Clock::time_point & scan_ref_time,
     const mrpt::maps::CPointsMap::Ptr & deskewedCloud);
 
-  /** Appends a "metadata" CObservationComment (frame bbox + the local velocity
-   *  buffer needed for precise later deskew) to a keyframe's sensory frame.
-   *  Shared by the self-built simplemap and the shared-keyframe-map push so both
-   *  carry the same per-keyframe velocity window. */
+  /** Sets the odometry's entries of the keyframe metadata (frame bbox, the
+   *  local velocity buffer and twist needed for a precise later de-skew) in
+   *  the "metadata" CObservationComment of a keyframe's sensory frame, which
+   *  is added if it has none. Shared by the self-built simplemap and the
+   *  shared-keyframe-map push so both carry the same per-keyframe velocity
+   *  window. */
   void appendKeyframeMetadataObs(
     mrpt::obs::CSensoryFrame & keyframe_obs, const mrpt::Clock::time_point & scan_ref_time,
     const mp2p_icp::metric_map_t & observation);
@@ -2809,6 +2906,9 @@ constexpr std::array<T, N> create_array(const T & value)
   return detail::create_array(value, std::make_index_sequence<N>());
 }
 }  // namespace mola
+
+/** Feature macro: LidarOdometry::setLocalMapScanCallback() is available */
+#define MOLA_LO_HAS_LOCAL_MAP_SCAN_CALLBACK 1
 
 MRPT_ENUM_TYPE_BEGIN_NAMESPACE(mola, mola::InitLocalization)
 MRPT_FILL_ENUM(InitLocalization::FixedPose);
