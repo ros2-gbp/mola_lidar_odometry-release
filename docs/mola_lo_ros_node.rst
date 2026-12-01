@@ -274,6 +274,28 @@ runs **MOLA-LO** live on point clouds received from a ROS 2 topic, **demonstrati
       With the smoother publishing ``map → odom`` itself (``MOLA_PUBLISH_MAP_TO_ODOM_TF=true``),
       set it to ``state_estimation/map_odom``.
 
+    * ``min_time_between_scans`` (default ``1e-3``):
+      Skip LiDAR scans closer in time than this [seconds] to the last processed one, to save
+      CPU. To process 1 out of N scans of an F Hz LiDAR, use (N - 0.5) / F, e.g. ``0.15``
+      (1 of 2) or ``0.25`` (1 of 3) for a 10 Hz sensor. Sets ``MOLA_MIN_TIME_BETWEEN_SCANS``.
+      Use it with an IMU (e.g. ``mola_deskew_method:=MotionCompensationMethod::IMU``): without
+      one, only on smooth vehicles and at most 1 of 2 (see ``MOLA_MIN_TIME_BETWEEN_SCANS`` in the
+      pipeline documentation for the measurements).
+      With ``publish_localization_following_rep105:=True``, ``map -> odom`` is still
+      re-broadcast at a fixed rate; in direct ``map -> base_link`` mode without the smoother,
+      ``/tf`` is only updated once per processed scan.
+
+    * ``adaptive_decimation`` (default ``False``):
+      Skip LiDAR scans while the platform moves little, and process every scan when it turns,
+      moves fast, or registration gets marginal. Needs an IMU and ``gyro_rotation_prior:=True``
+      (ignored without it). Sets ``MOLA_ADAPTIVE_DECIMATION``; see that variable in the pipeline
+      documentation for its budgets.
+
+    * ``gyro_rotation_prior`` (default empty):
+      ICP rotation prior from the gyroscope (``True``/``False``). Empty keeps
+      ``MOLA_GYRO_ROTATION_PRIOR`` from the environment, else off. See that variable in the
+      pipeline documentation for when to enable it.
+
     * ``mola_bridge_odometry_frame`` (default ``odom``):
       BridgeROS2's odom ``/tf`` frame name (the REP-105 "odom" child or the parent of
       an externally-published odometry TF).
@@ -328,6 +350,10 @@ runs **MOLA-LO** live on point clouds received from a ROS 2 topic, **demonstrati
       motion model (``odom_motion_model_a1..a4``) rather than with the
       ``relative_pose_increment_sigma_*`` shared by every pose source (e.g. LiDAR odometry
       published in its own frame), so wheels and LiDAR odometry can be weighted apart.
+      This odometry (or that of ``forward_ros_tf_odom_to_mola``) is also taken as the vehicle
+      motion during an initial global search, unless ``MOLA_LO_INIT_GLOBAL_SEARCH_MOTION_ODOMETRY``
+      is already set: it must be relative (e.g. wheels), never GNSS-aided (set that variable
+      to ``none`` to opt out). Without any, the vehicle is assumed still during the search.
 
     * ``publish_local_map`` (default ``True``):
       Whether to publish the local map as a point cloud on ``/lidar_odometry/localmap_points``.
