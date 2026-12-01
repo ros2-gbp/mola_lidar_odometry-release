@@ -26,6 +26,9 @@
 
 // mp2p_icp:
 #include <mp2p_icp_filters/FilterDeskew.h>
+#if __has_include(<mp2p_icp/keyframe_metadata.h>)
+#include <mp2p_icp/keyframe_metadata.h>
+#endif
 
 // MRPT:
 #include <mrpt/core/get_env.h>
@@ -191,7 +194,27 @@ bool LidarOdometry::isPipelineUsingIMU_locked() const
   return *state_.isPipelinesUsingIMU;
 }
 
-#if defined(MOLA_LO_HAS_MAP_GRAVITY_ESTIMATOR)
+bool LidarOdometry::localMapScansAreDeskewed() const
+{
+  auto lckState = mrpt::lockHelper(state_mtx_);
+  return localMapScansAreDeskewed_locked();
+}
+
+bool LidarOdometry::localMapScansAreDeskewed_locked() const
+{
+  // The early de-skew of preprocessScan() runs, and compensates motion:
+  if (state_.pc_deskew.empty() || (params_.optimize_twist && !isPipelineUsingIMU_locked())) {
+    return false;
+  }
+  for (const auto & stage : state_.pc_deskew) {
+    const auto deskew = std::dynamic_pointer_cast<mp2p_icp_filters::FilterDeskew>(stage);
+    if (deskew && deskew->method != mp2p_icp_filters::MotionCompensationMethod::None) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void LidarOdometry::closeMapGravityInterval(
   double timestamp, const mrpt::poses::CPose3D & pose, const mrpt::math::TTwist3D & twistLocal)
 {
@@ -261,7 +284,6 @@ void LidarOdometry::closeMapGravityInterval(
   }
 }
 
-#if defined(MOLA_LO_CAN_RELEVEL_MAP_FRAME)
 void LidarOdometry::evaluateMapFrameRelevel(const mola::imu::MapGravityEstimator::Result & r)
 {
   // Caller holds state_mtx_ and imu_state_mtx_.
@@ -394,11 +416,7 @@ void LidarOdometry::applyMapFrameRelevel()
 
   // 5/6: the state estimator, whose stored poses are map-frame too.
   if (state_.navstate_fuse) {
-#if defined(MOLA_KERNEL_NAVSTATE_FILTER_HAS_TRANSFORM_FRAME)
     const bool ok = state_.navstate_fuse->transform_frame(b);
-#else
-    const bool ok = false;
-#endif
     if (!ok) {
       // Without frame support the only consistent option is to drop the
       // estimator state: keeping poses in the old frame would feed the next
@@ -432,34 +450,7 @@ void LidarOdometry::applyMapFrameRelevel()
     b.asString().c_str(),
     mrpt::RAD2DEG(mrpt::poses::Lie::SO<3>::log(b.getRotationMatrix()).norm()));
 }
-#else
-// Built against a mola/mola_pose_list/mola_kernel without the pieces the gauge
-// change needs. The feature stands down rather than rotating part of the state.
-void LidarOdometry::evaluateMapFrameRelevel(const mola::imu::MapGravityEstimator::Result &)
-{
-  auto & mg = state_.map_gravity;
-  if (!params_.imu_gravity_correction.map_gravity.relevel_map_frame || mg.relevel_decided) {
-    return;
-  }
-  mg.relevel_decided = true;
-  MRPT_LOG_WARN(
-    "map_gravity.relevel_map_frame is enabled but this build cannot apply it: it needs "
-    "SearchablePoseList::transform_left_multiply() and NavStateFilter::transform_frame(), "
-    "which this mola_pose_list / mola_kernel does not provide. Standing down; upgrade "
-    "those packages to use it.");
-}
 
-void LidarOdometry::applyMapFrameRelevel() {}
-#endif
-#endif  // MOLA_LO_HAS_MAP_GRAVITY_ESTIMATOR
-
-// Deliberately NOT inside the map-gravity block above: the rank-2 prior is a
-// mp2p_icp feature and stands on its own, using the map-frame gravity estimate
-// only when there is one (see the inner guard below). Its declaration and its
-// call site are gated on MOLA_LO_HAS_MP2P_GRAVITY_PRIOR alone, so gating the
-// definition on both leaves the symbol undefined whenever a build has the
-// newer mp2p_icp but the older mola_imu_preintegration.
-#if defined(MOLA_LO_HAS_MP2P_GRAVITY_PRIOR)
 std::optional<mp2p_icp::GravityPrior> LidarOdometry::buildGravityPrior() const
 {
   // Caller holds state_mtx_; gravity_estimator and map_gravity are fed by the
@@ -515,7 +506,6 @@ std::optional<mp2p_icp::GravityPrior> LidarOdometry::buildGravityPrior() const
   double extraSigmaRad = 0;
   bool upMapFromEstimator = false;
 
-#if defined(MOLA_LO_HAS_MAP_GRAVITY_ESTIMATOR)
   // Preferred source: the online map-frame gravity estimate. It replaces the
   // one-shot capture below, whose error is whatever the accelerometer average
   // happened to be at the first keyframe and which never improves afterwards.
@@ -536,7 +526,6 @@ std::optional<mp2p_icp::GravityPrior> LidarOdometry::buildGravityPrior() const
       }
     }
   }
-#endif
 
   if (!upMapFromEstimator) {
     if (state_.gravity_calib_pitch_roll.has_value()) {
@@ -555,8 +544,6 @@ std::optional<mp2p_icp::GravityPrior> LidarOdometry::buildGravityPrior() const
   g.sigma_rad = std::sqrt(s * s + extraSigmaRad * extraSigmaRad);
   return g;
 }
-
-#endif  // MOLA_LO_HAS_MP2P_GRAVITY_PRIOR
 
 std::optional<mrpt::math::TVector3D> LidarOdometry::odometryUpBody() const
 {
@@ -735,6 +722,40 @@ double LidarOdometry::effectiveGravitySigmaRad() const
   return std::sqrt(sigma0 * sigma0 + (*disp) * (*disp));
 }
 
+bool LidarOdometry::adaptiveDecimationSkips(
+  const CObservation & obs, const std::optional<double> & imuCoverageEndTime)
+{
+  ::mola::AdaptiveDecimation::Scan scan;
+  scan.stamp = mrpt::Clock::toDouble(obs.timestamp);
+  // A finite coverage end bounds where the latest gyroscope reading must be:
+  if (imuCoverageEndTime && std::isfinite(*imuCoverageEndTime)) {
+    scan.sweep_end = *imuCoverageEndTime;
+  }
+  const auto itLast = state_.last_obs_tim_by_label.find(obs.sensorLabel);
+  const auto itStamps = state_.recent_lidar_stamps.find(obs.sensorLabel);
+  if (
+    itLast != state_.last_obs_tim_by_label.end() && itStamps != state_.recent_lidar_stamps.end() &&
+    itStamps->second.size() >= 2) {
+    const auto & stamps = itStamps->second;
+    scan.gap = mrpt::system::timeDifference(itLast->second, obs.timestamp);
+    scan.period = stamps.peek(stamps.size() - 1) - stamps.peek(stamps.size() - 2);
+  }
+  scan.last_registration_good = state_.last_icp_was_good && !state_.last_pose_from_prediction;
+  // Only a motion model the last registration actually used: right after a
+  // (re)localization its twist is not an estimate yet.
+  if (state_.last_motion_model_output && state_.last_motion_model_used) {
+    scan.twist = state_.last_motion_model_output->twist;
+  }
+
+  const char * reason = state_.adaptive_decimation.decide(scan, params_.adaptive_decimation);
+  if (!reason) {
+    ++adaptive_skipped_count_;
+    return true;
+  }
+  adaptive_process_reasons_[reason]++;
+  return false;
+}
+
 // here happens the main stuff:
 void LidarOdometry::processLidarScan(  // NOLINT
   const CObservation::ConstPtr & obs, const std::optional<double> imuCoverageEndTime,
@@ -742,7 +763,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
 {
   using namespace std::string_literals;
 
-#ifdef MOLA_KERNEL_VIZ_HAS_METRICS
   // Reports the total per-scan "onLidar" cost (all nested profiler sections
   // included) as a live metric. Declared before tle_global so it destructs
   // right after it, once profiler_ has just recorded the finished "onLidar"
@@ -772,7 +792,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
     }
     LidarOdometry * self;
   } onLidarTimeMetricReporter{this};
-#endif
 
   const ProfilerEntry tle_global(profiler_, "onLidar");
 
@@ -854,8 +873,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
   // for rate stats:
   state_.append_lidar_stamp(obs->sensorLabel, obs->timestamp, *this);
 
-  // Only process pointclouds that are sufficiently apart in time:
-
   // Keep timestamps for logging purposes:
   state_.last_obs_timestamp = this_obs_tim;
   state_.last_obs_reception_time = mrpt::Clock::now();
@@ -877,18 +894,29 @@ void LidarOdometry::processLidarScan(  // NOLINT
     }
   }
 
+  // Only process pointclouds that are sufficiently apart in time, measured in
+  // sensor time from the last processed scan of the same sensor. This is also
+  // the intentional decimation knob (keep 1 out of N scans). It runs after
+  // consumePendingImu() on purpose: the IMU samples of a skipped scan still
+  // reach the IMU-derived state, and only the costly stages are avoided.
   if (state_.last_obs_tim_by_label.count(obs->sensorLabel) != 0) {
     const double lidar_delta_time =
       mrpt::system::timeDifference(state_.last_obs_tim_by_label[obs->sensorLabel], this_obs_tim);
 
     if (lidar_delta_time < params_.min_time_between_scans) {
       // Drop observation.
+      ++min_time_skipped_count_;
       MRPT_LOG_DEBUG_FMT(
         "onLidarImpl: dropping observation, for %f< "
         "`min_time_between_scans`=%f.",
         lidar_delta_time, params_.min_time_between_scans);
       return;
     }
+  }
+
+  // Adaptive decimation, driven by the motion since the last processed scan:
+  if (params_.adaptive_decimation.enabled && adaptiveDecimationSkips(*obs, imuCoverageEndTime)) {
+    return;
   }
 
   // Use the observation to update the estimated sensor range:
@@ -900,6 +928,9 @@ void LidarOdometry::processLidarScan(  // NOLINT
     if (!state_.estimated_observation_radius.has_value()) {
       MRPT_LOG_THROTTLE_WARN(
         5.0, "Skipping LiDAR scan with no valid points: cannot estimate the observation radius.");
+      if (params_.adaptive_decimation.enabled) {
+        state_.adaptive_decimation.onScanDropped();
+      }
       return;
     }
   }
@@ -930,6 +961,19 @@ void LidarOdometry::processLidarScan(  // NOLINT
   // Stage 1: points, de-skew and filters:
   std::optional<PreprocessedScan> preprocessed = preprocessScan(*obs, sf);
   if (!preprocessed) {
+    // A scan dropped here was never registered: with a single LiDAR, the last
+    // registered one stays the reference of min_time_between_scans, so a
+    // dropped scan does not stretch the gap between registrations.
+    if (sf.size() == 1) {
+      if (last_obs_tim) {
+        state_.last_obs_tim_by_label[obs->sensorLabel] = *last_obs_tim;
+      } else {
+        state_.last_obs_tim_by_label.erase(obs->sensorLabel);
+      }
+    }
+    if (params_.adaptive_decimation.enabled) {
+      state_.adaptive_decimation.onScanDropped();
+    }
     return;
   }
   // The stages below read and update these:
@@ -963,7 +1007,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
   // A stall long enough restarts the local map at the current pose:
   bool recoverFromStallNow = false;
 
-#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK)
   // Whether this scan's keyframe will be pushed to a central-map backend
   // (e.g. mola_mapper_3d), at the same sparsity as the self-written simplemap
   // but independently of whether params_.simplemap.generate is set:
@@ -971,7 +1014,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
   // Built inside the lock, invoked after releasing state_mtx_ (see below):
   std::optional<mola::SharedKeyframeMap::KeyframeInsertRequest> pendingKfReq;
   std::shared_ptr<mola::SharedKeyframeMap> pendingKfSink;
-#endif
 #if defined(MOLA_LO_HAS_LOCAL_MAP_REBUILD)
   const uint64_t localMapGeneration = local_map_generation_.load();
 #endif
@@ -1035,6 +1077,7 @@ void LidarOdometry::processLidarScan(  // NOLINT
       state_.motion_model_implausible++;
     }
   }
+  state_.last_motion_model_used = hasMotionModel;
 
   tleMotion.stop();
 
@@ -1048,9 +1091,7 @@ void LidarOdometry::processLidarScan(  // NOLINT
     updateLocalMap = true;
     updateSimpleMap = params_.simplemap.generate;  // and the simplemap, if built
     distance_enough_sm = true;                     // as a KeyFrame with SF
-#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK)
     pushToSharedKeyframeMapNow = static_cast<bool>(state_.shared_keyframe_map_sink);
-#endif
 
     startMapAtFirstScan(*obs, scan_ref_time);
   } else {
@@ -1144,7 +1185,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
     // Apply the IMU verticality constraint as a yaw-free, rank-2 observation
     // handled by the solver itself: it constrains only the two tilt DOFs and
     // never touches yaw or translation.
-#if defined(MOLA_LO_HAS_MP2P_GRAVITY_PRIOR)
     if (params_.imu_gravity_correction.enabled && params_.imu_gravity_correction.use_rank2_prior) {
       in.gravityPrior = buildGravityPrior();
       if (in.gravityPrior.has_value()) {
@@ -1155,7 +1195,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
           mrpt::RAD2DEG(in.gravityPrior->sigma_rad));
       }
     }
-#endif
 
     // Legacy path: fold the gravity-derived pitch/roll into the SE(3) prior.
     if (params_.imu_gravity_correction.enabled && !params_.imu_gravity_correction.use_rank2_prior) {
@@ -1256,9 +1295,7 @@ void LidarOdometry::processLidarScan(  // NOLINT
     // Run ICP
     // -----------------------------------------------------
     ProfilerEntry tle_icp(profiler_, "onLidar.3.run_icp");
-#ifdef MOLA_KERNEL_VIZ_HAS_METRICS
     const double icp_t0 = mrpt::Clock::nowDouble();
-#endif
 
     mrpt::math::TPose3D current_solution = in.init_guess_local_wrt_global;
     size_t twistCorrectionCount = 0;
@@ -1350,14 +1387,9 @@ void LidarOdometry::processLidarScan(  // NOLINT
       }
 
       // Run ICP:
-#if defined(MOLA_LO_HAS_MP2P_GRAVITY_PRIOR)
       icpCase.icp->align(
         *observation, *state_.local_map, current_solution, icp_params, icp_result, in.prior,
         std::nullopt /*outputDebugInfo*/, in.gravityPrior);
-#else
-      icpCase.icp->align(
-        *observation, *state_.local_map, current_solution, icp_params, icp_result, in.prior);
-#endif
 
       // A hook stop leaves the loop before its counter increments, so the
       // stopped iteration is not included in nIterations: count it here, or a
@@ -1434,7 +1466,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
     out.goodness = icp_result.quality;
     out.icp_iterations = icp_result.nIterations;
 
-#ifdef MOLA_KERNEL_VIZ_HAS_METRICS
     // Stream ICP metrics to the visualizer's live plot windows, if any
     // (mola_viz_imgui "Plots" menu; no-op on the nanogui backend / when
     // nobody is plotting). Registered lazily since visualizer_ may not be
@@ -1448,7 +1479,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
       metric_icp_time_ms_->push(1000.0 * (mrpt::Clock::nowDouble() - icp_t0));
       metric_icp_goodness_->push(100.0 * out.goodness);
     }
-#endif
 
     MRPT_LOG_DEBUG_FMT(
       "ICP (kind=%u): goodness=%.02f%% iters=%u pose=%s "
@@ -1591,6 +1621,11 @@ void LidarOdometry::processLidarScan(  // NOLINT
     state_.last_icp_quality = out.goodness;
     state_.last_icp_iterations = out.icp_iterations;
 
+    if (params_.adaptive_decimation.enabled) {
+      state_.adaptive_decimation.addRegistrationQuality(
+        mrpt::Clock::toDouble(this_obs_tim), out.goodness, params_.adaptive_decimation);
+    }
+
     restartFromScratch = !icpQualityGood && state_.estimated_trajectory.size() == 1 &&
                          params_.local_map_updates.enabled && !state_.map_has_been_loaded;
 
@@ -1701,7 +1736,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
       captureMapOriginVerticality(state_.last_lidar_pose.mean);
     }
 
-#if defined(MOLA_LO_HAS_MAP_GRAVITY_ESTIMATOR)
     // Close the preintegration interval at this newly-committed pose. Only on a
     // good ICP: the estimator trusts the odometry's RELATIVE attitude, so a
     // failed registration must not enter the window.
@@ -1717,7 +1751,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
     // this scan reaches the local map or the simplemap, so nothing is ever
     // written in the frame that is about to be replaced.
     applyMapFrameRelevel();
-#endif
 
     // Update for stats in CSV format:
     {
@@ -1908,18 +1941,10 @@ void LidarOdometry::processLidarScan(  // NOLINT
        );
     // clang-format on
 
-#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK)
     pushToSharedKeyframeMapNow =
       static_cast<bool>(state_.shared_keyframe_map_sink) && icpIsGood && distance_enough_sm;
-#endif
 
-    if (
-      (updateSimpleMap
-#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK)
-       || pushToSharedKeyframeMapNow
-#endif
-       ) &&
-      distance_enough_sm) {
+    if ((updateSimpleMap || pushToSharedKeyframeMapNow) && distance_enough_sm) {
       // Advance the keyframe-sparsity reference point even when
       // simplemap.generate is disabled, as long as something (the sink)
       // still needs the distance_enough_sm criterion to actually behave as
@@ -1983,7 +2008,19 @@ void LidarOdometry::processLidarScan(  // NOLINT
       sf, distance_enough_sm, observation, scan_ref_time, fullCloudForVizAndPublish);
   }
 
-#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK)
+  // The scan inserted into the local map, to whoever observes them. Last, so
+  // a failing observer cannot cost this scan its local map or simplemap
+  // update; and its failure is not the odometry's.
+  if (updateLocalMap && local_map_scan_callback_ && fullCloudForVizAndPublish) {
+    try {
+      local_map_scan_callback_(
+        scan_ref_time, state_.last_lidar_pose.mean, fullCloudForVizAndPublish,
+        preprocessed->usedEarlyDeskew && localMapScansAreDeskewed_locked());
+    } catch (const std::exception & e) {
+      MRPT_LOG_WARN_STREAM("LocalMapScanCallback threw, ignored: " << e.what());
+    }
+  }
+
   // Build the keyframe request while holding state_mtx_; the actual sink call
   // is deferred to after all state accesses so state_mtx_ can be released first:
   if (pushToSharedKeyframeMapNow) {
@@ -2010,12 +2047,10 @@ void LidarOdometry::processLidarScan(  // NOLINT
     pendingKfReq = std::move(req);
     pendingKfSink = state_.shared_keyframe_map_sink;
   }
-#endif
 
   // Stage 5: publish, and update the GUI:
   publishScanResults(*preprocessed, scan_ref_time, lckState);
 
-#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK)
   // All state_ accesses are done; release state_mtx_ before invoking the sink
   // so it no longer blocks other state-mutex users during IPC/slow operations:
   if (pendingKfReq) {
@@ -2043,7 +2078,6 @@ void LidarOdometry::processLidarScan(  // NOLINT
         << mrpt::system::dateTimeToString(pendingKfReq->timestamp) << " (unknown exception)");
     }
   }
-#endif
 }
 
 std::optional<LidarOdometry::PreprocessedScan> LidarOdometry::preprocessScan(
@@ -2095,7 +2129,8 @@ std::optional<LidarOdometry::PreprocessedScan> LidarOdometry::preprocessScan(
   }
 
   // Keep reference to the deskewed or raw cloud for viz/publish:
-  // (shallow copy, just the shared_ptr)
+  // (shallow copy, just the shared_ptr). Never modified after this point:
+  // LocalMapScanCallback consumers keep the pointer and read it later.
   mrpt::maps::CPointsMap::Ptr fullCloudForVizAndPublish;
   if (observation->layers.count("deskewed") != 0) {
     auto pts = observation->point_layer("deskewed");
@@ -2523,7 +2558,6 @@ void LidarOdometry::insertScanIntoLocalMap(
 
   tle2.stop();
 
-#ifdef MOLA_KERNEL_VIZ_HAS_METRICS
   // Stream the local-map update cost to the visualizer's live plot
   // windows, mirroring the ICP time/goodness metrics above.
   if (visualizer_) {
@@ -2534,7 +2568,6 @@ void LidarOdometry::insertScanIntoLocalMap(
     metric_update_local_map_time_ms_->push(
       1000.0 * profiler_.getLastTime("onLidar.4.update_local_map"));
   }
-#endif
 }
 
 void LidarOdometry::publishScanResults(
@@ -2840,10 +2873,7 @@ void LidarOdometry::appendKeyframeMetadataObs(
 {
   using namespace std::string_literals;
 
-  auto metadataObs = mrpt::obs::CObservationComment::Create();
-  metadataObs->timestamp = scan_ref_time;
-  metadataObs->sensorLabel = "metadata";
-
+  // The keyframe metadata (see the "MOLA keyframe metadata" docs page):
   mrpt::containers::yaml kf_metadata = mrpt::containers::yaml::Map();
   std::optional<mrpt::math::TBoundingBoxf> bbox;
   for (const auto & [layerName, layerMap] : observation.layers) {
@@ -2872,7 +2902,6 @@ void LidarOdometry::appendKeyframeMetadataObs(
     kf_metadata["deskew_twist"] = twist;
   }
 
-#if defined(MOLA_LO_HAS_MAP_GRAVITY_ESTIMATOR)
   // A map-frame gauge change makes the keyframe poses of this run
   // non-comparable with those of a run without it, so record it where the
   // poses themselves are stored.
@@ -2883,13 +2912,24 @@ void LidarOdometry::appendKeyframeMetadataObs(
         "'"s + state_.map_gravity.applied_relevel->asString() + "'"s;
     }
   }
-#endif
 
-  // convert yaml to string:
+#if defined(MP2P_ICP_HAS_KEYFRAME_METADATA)
+  try {
+    mp2p_icp::set_keyframe_metadata(keyframe_obs, kf_metadata, scan_ref_time);
+    return;
+  } catch (const std::exception & e) {
+    // The helper refuses what would not read back as written: the keyframe
+    // still gets its metadata, written as it always was.
+    MRPT_LOG_THROTTLE_WARN_STREAM(
+      10.0, "Keyframe metadata written without verification: " << e.what());
+  }
+#endif
+  auto metadataObs = mrpt::obs::CObservationComment::Create();
+  metadataObs->timestamp = scan_ref_time;
+  metadataObs->sensorLabel = "metadata";
   std::stringstream ss;
   ss << kf_metadata;
   metadataObs->text = ss.str();
-
   keyframe_obs.insert(metadataObs);
 }
 
@@ -2939,12 +2979,16 @@ void LidarOdometry::doUpdateSimpleMap(
     }
     for (std::size_t i = 0; i < attached.size(); i++) {
       const auto & o = attached[i];
-      // The same observation may match more than one source, or be in `sf`:
+      // The same observation may match more than one source, or be in `sf`.
+      // A keyframe metadata comment of the input is not attached: this
+      // keyframe gets its own.
       const bool dup =
         std::find(attached.begin(), attached.begin() + static_cast<std::ptrdiff_t>(i), o) !=
           attached.begin() + static_cast<std::ptrdiff_t>(i) ||
         std::any_of(sf.begin(), sf.end(), [&](const auto & e) { return e == o; });
-      if (!dup) {
+      const bool inputMetadata = o->sensorLabel == "metadata" &&
+                                 dynamic_cast<const mrpt::obs::CObservationComment *>(o.get());
+      if (!dup && !inputMetadata) {
         keyframe_obs->insert(keyframeObservation(o));
       }
     }
