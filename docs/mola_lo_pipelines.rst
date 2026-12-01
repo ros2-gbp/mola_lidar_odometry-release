@@ -587,6 +587,75 @@ Sensor inputs: LiDAR
 - ``MOLA_LIDAR_MAX_TIME_OFFSET`` (Default: ``0.1`` [s]): Maximum delay between different LiDAR observations to handle them together.
   Note that deskewing takes into account the exact delays between clouds from different LiDARs.
 
+- ``MOLA_MIN_TIME_BETWEEN_SCANS`` (Default: ``1e-3`` [s]): Skip scans closer in time than this
+  to the last processed scan of the same sensor, measured in sensor time. Use it to save CPU by
+  processing only 1 out of N scans of an F Hz LiDAR with a value of (N - 0.5) / F, e.g. ``0.15``
+  (1 of 2) or ``0.25`` (1 of 3) at 10 Hz. Skipped scans cost almost nothing, and their IMU readings
+  are still used. Keep the resulting gap well below the state estimator's
+  ``max_time_to_use_velocity_model`` (``MOLA_MAX_TIME_TO_USE_VELOCITY_MODEL``, 0.75 s in the shipped
+  estimator files), or its velocity model is lost between scans.
+
+  Measured guidance (22 sequences with an IMU: hand-held, legged and wheeled platforms; plus
+  LiDAR-only runs):
+
+  - **With an IMU** (IMU de-skew and the gyroscope rotation prior, ``MOLA_GYRO_ROTATION_PRIOR``),
+    1 of 2 kept the accuracy on every sequence and cut the process CPU by 35-45%. 1 of 3 and 1 of 4
+    save 50-70%, but made registration fail on a hand-held sequence whose scene was already
+    marginal. Without the gyroscope rotation prior, 1 of 2 still lost accuracy on some hand-held
+    runs with the simple estimator.
+  - **Without an IMU**, the prediction over the larger gap is a constant-velocity extrapolation.
+    Hand-held runs failed already at 1 of 2, and car sequences at 1 of 3. Use it only on smooth
+    vehicles, and at most 1 of 2.
+
+- ``MOLA_ADAPTIVE_DECIMATION`` (Default: ``false``): Skip LiDAR scans while the platform moves
+  little, and process every scan when it moves more. A scan is skipped only if, by the next scan,
+  the motion since the last processed one stays within all these budgets:
+
+  - ``MOLA_ADAPTIVE_DECIMATION_MAX_ROTATION_DEG`` (Default: ``8.0`` [deg]): rotation, from the
+    integrated gyroscope.
+  - ``MOLA_ADAPTIVE_DECIMATION_MAX_DISTANCE`` (Default: ``1.5`` [m]): distance, from the state
+    estimator's linear speed.
+  - ``MOLA_ADAPTIVE_DECIMATION_MAX_SKIPPED`` (Default: ``3``): consecutive skipped scans.
+  - ``MOLA_ADAPTIVE_DECIMATION_MAX_TIME_GAP`` (Default: ``0.45`` [s]): time between processed
+    scans. Keep it well below the estimator's ``max_time_to_use_velocity_model``.
+
+  It also processes the scan after a rejected registration or after a dropped scan, and every scan
+  for ``MOLA_ADAPTIVE_DECIMATION_QUALITY_HOLD_TIME`` (Default: ``2.0`` [s]) after a registration
+  whose quality fell below ``MOLA_ADAPTIVE_DECIMATION_MIN_QUALITY_RATIO`` (Default: ``0.97``) times
+  its recent median (``0`` in either turns this rule off): in scenes where registration is
+  marginal, the larger steps of skipped scans are what makes it fail. The distance budget uses the
+  estimator speed only once the motion model is in use again, so right after a (re)localization
+  every scan is processed.
+
+  It needs an IMU: without gyroscope readings every scan is processed, unless
+  ``MOLA_ADAPTIVE_DECIMATION_REQUIRE_GYRO`` is ``false``, which takes the rotation from the
+  estimator twist. That twist is one processed scan old and misses the start of fast turns.
+  It also needs ``MOLA_GYRO_ROTATION_PRIOR=true``, and is ignored (with a warning) without it:
+  the rotation of the skipped scans only reaches the registration through that prior. Without it,
+  on a hand-held rig, skipping up to 3 scans while the net rotation stayed small broke the
+  registration on several sequences (sensor rocking back and forth while walking).
+  It acts on top of ``MOLA_MIN_TIME_BETWEEN_SCANS``, and is ignored with several LiDARs. It is
+  available in the 3D pipelines (``lidar3d-*.yaml``), not in ``lidar2d.yaml`` nor in
+  ``extras/lidar3d-kissicp-like.yaml``. Skipped scans are reported in the diagnostics as
+  ``adaptive_skipped_scans``.
+
+  Measured with the defaults on the same 22 IMU sequences as above: it processed 26-36% of the
+  scans (fewer on slow, smooth platforms), with no registration failure, including the sequence
+  where a fixed 1 of 3 or 1 of 4 broke. That is fewer scans than the safe fixed setting (1 of 2).
+
+- ``MOLA_GYRO_ROTATION_PRIOR`` (Default: ``false``): ICP pose prior rotation from the gyroscope:
+  the last registered pose rotated by the gyroscope rotation since then, with sigma
+  ``MOLA_GYRO_ROTATION_PRIOR_SIGMA_DEG`` (Default: ``0.05`` [deg]) plus
+  ``MOLA_GYRO_ROTATION_PRIOR_SIGMA_DEG_PER_S`` (Default: ``0.5`` [deg/s]) times the interval. It
+  constrains rotations the scene does not (e.g. yaw with few distinctive structures in view), and
+  is inert without an IMU. It uses the gyroscope bias of an IMU bias source when one is active
+  (e.g. the smoother with ``MOLA_NAVSTATE_IMU_BIAS_TRACKING=true``); otherwise the raw readings.
+  Measured with an IMU on 37 sequences (hand-held, legged and wheeled): it lowered the error of
+  hand-held runs in a large building by up to 60%, was neutral on most others, and made a few
+  worse (up to x1.8). On a hand-held rig with a MEMS gyroscope biased by ~0.7 deg/s and no bias
+  source, it bent the whole trajectory (meters of error, doubled walls). Enable it for IMUs with a
+  small or estimated bias.
+
 - ``MOLA_ABS_MIN_SENSOR_RANGE`` (Default: ``5.0`` [m]): Absolute minimum for the otherwise
   automatically detected observation radius (see ``ESTIMATED_OBSERVATION_RADIUS``).
 
@@ -1127,9 +1196,16 @@ Initial localization
   for the pose in the map around it (with ``mola_relocalization``), and only accept an unambiguous match. Yaw is
   searched too if uncertain. While searching, the state estimator pose is accepted up to
   ``MOLA_LO_INIT_GLOBAL_SEARCH_MAX_POS_SIGMA`` (Default: ``5.0`` [m]) of position uncertainty, and its
-  orientation uncertainty is not checked. Intended for starting with the vehicle still: a search may take
-  seconds, the scans arriving meanwhile are dropped, and the found pose is taken as the pose at the end of
-  the search.
+  orientation uncertainty is not checked. A search may take seconds and the scans arriving meanwhile are
+  dropped: the found pose is carried to the end of the search with the motion of
+  ``MOLA_LO_INIT_GLOBAL_SEARCH_MOTION_ODOMETRY``, or taken as is (the vehicle assumed still) without one.
+
+- ``MOLA_LO_INIT_GLOBAL_SEARCH_MOTION_ODOMETRY`` (Default: empty): Sensor label of a relative odometry source
+  (``CObservationOdometry`` or ``CObservationRobotPose``, e.g. wheel odometry) whose planar motion during a
+  global search is added to the found pose. Never a GNSS-aided pose, nor the state estimator: until localized,
+  its pose follows the GNSS noise, which would be taken as motion. Empty or ``none``: the vehicle is assumed
+  still. The ROS 2 launch file sets it to its external odometry (``odom_topic_name`` or
+  ``forward_ros_tf_odom_to_mola``), if any, unless already set.
 
 - ``MOLA_LO_INIT_GLOBAL_SEARCH_Z_FROM_MAP_RADIUS`` (Default: ``5.0`` [m]): The z of the searched poses is the one
   that puts the ground of the scan on the ground of the map below the prior (the lowest points within this
@@ -1185,6 +1261,13 @@ Visualization
    - ``MOLA_GUI_SHOW_ESTIMATED_GRAVITY_VECTOR`` (Default: ``false``): Overlay the estimated gravity direction vector in the 3D view.
    - ``MOLA_GUI_BACKGROUND_GRAY_LEVEL`` (Default: ``0.3``): Background brightness for the 3D view (0=black, 1=white).
    - ``MOLA_GUI_SHOW_LOCAL_MAP`` (Default: ``true``): Whether to render the local map in the GUI.
+   - ``MOLA_GUI_LOCAL_MAP_VIEW`` (Default: ``false``): Render the local map in a 3D view of its own (a
+     separate, dockable window with its own camera; ImGui GUI only), in the odometry's own frame, instead of
+     in the main view, where a mapper (e.g. ``mola_mapper``) draws its global map. The view also shows the
+     vehicle and the last scan (white), and, after each local map rebuild from the mapper's loop closures,
+     the local map as it was before it (magenta), to see what the rebuild changed.
+   - ``MOLA_GUI_LOCAL_MAP_VIEW_BEFORE_REBUILD`` (Default: ``true``): In that view, show the local map before
+     the last rebuild. Also a checkbox in the "View" panel.
    - ``MOLA_GUI_SHOW_GROUND_GRID`` (Default: ``true``): Whether to show the ground reference grid in the GUI.
    - ``MOLA_GUI_LOCAL_MAP_COLOR_BY_COORDINATE`` (Default: ``intensity``): Point field used to
      colorize the local map in the GUI (e.g. ``x``, ``y``, ``z``, ``ring``, ``intensity``).
