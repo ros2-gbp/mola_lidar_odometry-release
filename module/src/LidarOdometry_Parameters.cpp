@@ -25,6 +25,9 @@
 // MOLA:
 #include <mola_yaml/yaml_helpers.h>
 
+// MRPT:
+#include <mrpt/system/string_utils.h>
+
 namespace mola
 {
 
@@ -153,6 +156,35 @@ void LidarOdometry::Parameters::GyroRotationPrior::initialize(const Yaml & cfg)
     mrpt::format("gyro_rotation_prior: max_interval (%f) must be > 0", max_interval));
 }
 
+void LidarOdometry::Parameters::AdaptiveDecimation::initialize(const Yaml & cfg)
+{
+  YAML_LOAD_OPT(enabled, bool);
+  YAML_LOAD_OPT(max_skipped_scans, uint32_t);
+  YAML_LOAD_OPT(max_rotation_deg, double);
+  YAML_LOAD_OPT(max_distance, double);
+  YAML_LOAD_OPT(max_time_gap, double);
+  YAML_LOAD_OPT(require_gyro, bool);
+  YAML_LOAD_OPT(min_quality_ratio, double);
+  YAML_LOAD_OPT(quality_hold_time, double);
+
+  ASSERTMSG_(
+    max_rotation_deg > 0,
+    mrpt::format("adaptive_decimation: max_rotation_deg (%f) must be > 0", max_rotation_deg));
+  ASSERTMSG_(
+    max_distance > 0,
+    mrpt::format("adaptive_decimation: max_distance (%f) must be > 0", max_distance));
+  ASSERTMSG_(
+    max_time_gap > 0,
+    mrpt::format("adaptive_decimation: max_time_gap (%f) must be > 0", max_time_gap));
+  ASSERTMSG_(
+    min_quality_ratio >= 0 && min_quality_ratio <= 1,
+    mrpt::format(
+      "adaptive_decimation: min_quality_ratio (%f) must be in [0, 1]", min_quality_ratio));
+  ASSERTMSG_(
+    quality_hold_time >= 0,
+    mrpt::format("adaptive_decimation: quality_hold_time (%f) must be >= 0", quality_hold_time));
+}
+
 void LidarOdometry::Parameters::Visualization::initialize(const Yaml & cfg)
 {
   YAML_LOAD_OPT(map_update_decimation, int);
@@ -167,6 +199,8 @@ void LidarOdometry::Parameters::Visualization::initialize(const Yaml & cfg)
   YAML_LOAD_OPT(show_current_observation, bool);
   YAML_LOAD_OPT(show_last_deskewed_observations_decay, bool);
   YAML_LOAD_OPT(show_localmap, bool);
+  YAML_LOAD_OPT(local_map_view, bool);
+  YAML_LOAD_OPT(local_map_view_show_before_rebuild, bool);
   YAML_LOAD_OPT(observations_decay_seconds, double);
   YAML_LOAD_OPT(observations_initial_alpha, float);
   YAML_LOAD_OPT(current_observation_alpha, float);
@@ -295,19 +329,6 @@ void LidarOdometry::Parameters::load_keyframe_policy(
     mrpt::format(
       "%s.min_nearby_poses_occupied=%u must be >= 1", section_name,
       static_cast<unsigned>(o.min_nearby_poses_occupied)));
-
-#if !defined(MOLA_POSE_LIST_HAS_KFM_POSE_PLUMBING)
-  // The spatial policy delegates the occupancy count to
-  // SearchablePoseList::countNearby(), which older mola_pose_list versions do
-  // not have. Reject the combination instead of silently ignoring the option
-  // (the temporal policy does its own counting, so it is unaffected).
-  ASSERTMSG_(
-    o.min_nearby_poses_occupied == 1 || o.nearby_keyframe_time_window > 0,
-    mrpt::format(
-      "%s.min_nearby_poses_occupied>1 requires a newer mola_pose_list, or "
-      "nearby_keyframe_time_window to be enabled",
-      section_name));
-#endif
 
   ASSERTMSG_(
     o.nearby_keyframe_time_window >= 0, mrpt::format(
@@ -461,6 +482,10 @@ void LidarOdometry::Parameters::InitialLocalizationOptions::GlobalSearch::initia
   YAML_LOAD_OPT(same_mode_max_yaw_deg, double);
   YAML_LOAD_OPT(min_quality_margin, double);
   YAML_LOAD_OPT(retry_period, double);
+  YAML_LOAD_OPT(motion_odometry_sensor_label, std::string);
+  if (mrpt::system::lowerCase(mrpt::system::trim(motion_odometry_sensor_label)) == "none") {
+    motion_odometry_sensor_label.clear();
+  }
 
   ASSERT_GT_(resolution_xy, 0);
   ASSERT_GT_(resolution_yaw_deg, 0);

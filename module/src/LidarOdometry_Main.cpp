@@ -126,6 +126,8 @@ void LidarOdometry::shutdownCleanup()
     worker_viz_.clear();
     worker_viz_local_map_.clear();
     worker_publish_local_map_.clear();
+    worker_viz_rebuild_.clear();
+    worker_viz_view_.clear();
 
     // Run totals, once, in a form a harness can scrape. `no_motion_model` is
     // the number the corpus had no aggregate for: it is the difference between
@@ -157,6 +159,22 @@ void LidarOdometry::shutdownCleanup()
 
     if (const auto nInvalid = invalid_input_count_.load(); nInvalid > 0) {
       MRPT_LOG_WARN_FMT("Run totals: %zu observations dropped as invalid input", nInvalid);
+    }
+
+    if (const auto nSkipped = min_time_skipped_count_.load(); nSkipped > 0) {
+      MRPT_LOG_INFO_FMT(
+        "Run totals: %zu LiDAR scans skipped by min_time_between_scans=%.03f s", nSkipped,
+        params_.min_time_between_scans);
+    }
+
+    if (params_.adaptive_decimation.enabled) {
+      std::string reasons;
+      for (const auto & [reason, count] : adaptive_process_reasons_) {
+        reasons += mrpt::format(" %s=%zu", reason.c_str(), count);
+      }
+      MRPT_LOG_INFO_FMT(
+        "Run totals: %zu LiDAR scans skipped by adaptive_decimation; processed because of:%s",
+        adaptive_skipped_count_.load(), reasons.c_str());
     }
 
     if (params_.simplemap.generate) {
@@ -358,6 +376,12 @@ mrpt::maps::CSimpleMap LidarOdometry::reconstructedMap() const
 {
   auto lck = mrpt::lockHelper(state_simplemap_mtx_);
   return state_.reconstructed_simplemap;
+}
+
+void LidarOdometry::setLocalMapScanCallback(LocalMapScanCallback cb)
+{
+  auto lck = mrpt::lockHelper(state_mtx_);
+  local_map_scan_callback_ = std::move(cb);
 }
 
 std::optional<std::tuple<mrpt::poses::CPose3DPDFGaussian, mrpt::math::TTwist3D>>
