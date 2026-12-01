@@ -21,14 +21,13 @@
 
 // This module:
 #include <mola_lidar_odometry/LidarOdometry.h>
-#include <mrpt/obs/CObservationIMU.h>
-
-#if __has_include(<mola_relocalization/relocalization.h>)
+#include <mola_lidar_odometry/PoseHistory.h>
 #include <mola_relocalization/relocalization.h>
-#endif
-
+#include <mrpt/core/lock_helper.h>
 #include <mrpt/maps/CPointsMap.h>
 #include <mrpt/math/wrap2pi.h>
+#include <mrpt/obs/CObservationIMU.h>
+#include <mrpt/poses/CPose2D.h>
 #include <mrpt/poses/CPose3D.h>
 
 #include <algorithm>
@@ -193,11 +192,8 @@ void LidarOdometry::handleInitialLocalization()
 
         ip.max_samples_age = il.imu_initial_calibration_max_age;
         ip.required_samples = il.imu_initial_calibration_sample_count;
-#if defined(MOLA_IMU_PREINT_HAS_USE_IMU_ORIENT_PARAM)  // Remove in a few months from Dec 2025
         ip.use_imu_orientation = il.use_imu_orientation;
-#endif
 
-#if defined(MOLA_IMU_PREINT_HAS_INIT_TIME_WINDOW)
         if (il.imu_initial_calibration_legacy_mode) {
           MRPT_LOG_WARN_FMT(
             "initial_localization.imu_initial_calibration_sample_count is deprecated: it ties the "
@@ -217,22 +213,10 @@ void LidarOdometry::handleInitialLocalization()
             mrpt::DEG2RAD(il.imu_initial_calibration_max_dispersion_deg);
           ip.dispersion_timeout = il.imu_initial_calibration_dispersion_timeout;
         }
-#else
-        if (!il.imu_initial_calibration_legacy_mode) {
-          MRPT_LOG_WARN_FMT(
-            "Built against a mola_imu_preintegration without time-window support: "
-            "imu_initial_calibration_window_seconds is ignored and %u samples are used instead.",
-            static_cast<unsigned>(il.imu_initial_calibration_sample_count));
-        }
-#endif
       }
 
-#if defined(MOLA_IMU_PREINT_HAS_INIT_TIME_WINDOW)
       const auto imuReadiness = state_.imu_initializer->readiness();
       const bool imuIsReady = imuReadiness.ready;
-#else
-      const bool imuIsReady = state_.imu_initializer->isReady();
-#endif
 
       // Already collected enough samples?
       if (imuIsReady) {
@@ -240,7 +224,6 @@ void LidarOdometry::handleInitialLocalization()
         const auto & imu_calib_opt = state_.imu_initializer->getCalibration();
         ASSERT_(imu_calib_opt);
 
-#if defined(MOLA_IMU_PREINT_HAS_INIT_TIME_WINDOW)
         MRPT_LOG_INFO_FMT(
           "IMU initial attitude averaged over %.3f s (%zu samples, dispersion %.2f deg)%s",
           imuReadiness.span, imuReadiness.samples,
@@ -248,7 +231,6 @@ void LidarOdometry::handleInitialLocalization()
           imuReadiness.timed_out ? ", accepted on gate timeout: the platform never became still, "
                                    "so this attitude includes its motion"
                                  : "");
-#endif
 
         MRPT_LOG_INFO_STREAM("IMU automatic calibration done: " << imu_calib_opt->asString());
 
@@ -292,17 +274,12 @@ void LidarOdometry::handleInitialLocalization()
         state_.imu_initializer.reset();  // no longer needed
 
       } else {
-#if defined(MOLA_IMU_PREINT_HAS_INIT_TIME_WINDOW)
         MRPT_LOG_THROTTLE_INFO_FMT(
           5.0,
           "Waiting to initialize pitch & roll from the IMU: %s (%zu samples spanning %.3f s, "
           "dispersion %.2f deg, %.1f s elapsed)",
           imuReadiness.reason.c_str(), imuReadiness.samples, imuReadiness.span,
           mrpt::RAD2DEG(imuReadiness.dispersion.value_or(0.0)), imuReadiness.elapsed);
-#else
-        MRPT_LOG_THROTTLE_INFO(
-          5.0, "Waiting for enough IMU samples to initialize pitch & roll while stationary...");
-#endif
       }
     } break;
 
@@ -411,12 +388,7 @@ void LidarOdometry::handleInitialLocalizationStateEstimation()
   }
 
   // Now check if state estimator has converged
-#if MOLA_VERSION_CHECK(2, 5, 0)
   bool converged = state_.navstate_fuse->has_converged_localization(estimatedPose);
-#else
-  bool converged = false;
-  MRPT_LOG_THROTTLE_WARN(5.0, "Initialization from state estimation requires mola_kernel >= 2.5.0");
-#endif
 
   // Additional covariance check with our own thresholds
   const auto & gs = il.global_search;
@@ -555,12 +527,6 @@ void LidarOdometry::doGlobalSearchForInitialPose(
     "Global search around %s (+-%.2f m, +-%.1f deg): starting, %zu initial guesses...",
     prior.mean.asString().c_str(), halfXY, mrpt::RAD2DEG(halfYaw), region.initial_guesses);
 
-  // The estimator pose at the time of the searched cloud, to later carry the
-  // found pose over the vehicle motion during the search (the estimator may
-  // forget this time meanwhile):
-  const auto estimatorAtScan =
-    state_.navstate_fuse->estimated_navstate(scan_ref_time, params_.publish_reference_frame);
-
   mola::RelocalizationICP_SE2::Input in;
   in.reference_map = *state_.local_map;
   in.local_map = observation;
@@ -611,6 +577,14 @@ void LidarOdometry::doGlobalSearchForInitialPose(
   // scans, queued behind this one, and only then sets it.
   in.abort_requested = [this]() { return shutdown_cleanup_done_.load(); };
 #endif
+
+  // The odometry pose at the searched scan, taken now: a long search could
+  // outlast the odometry history.
+  std::optional<mrpt::poses::CPose3D> odoAtScan;
+  if (!gs.motion_odometry_sensor_label.empty()) {
+    auto lckImu = mrpt::lockHelper(imu_state_mtx_);
+    odoAtScan = globalSearchOdometryAt(mrpt::Clock::toDouble(scan_ref_time));
+  }
 
   const auto out = mola::RelocalizationICP_SE2::run(in);
 
@@ -671,32 +645,72 @@ void LidarOdometry::doGlobalSearchForInitialPose(
   // The scans that arrived during the search were dropped (drop_stale_scans),
   // and the found pose is given at the newest sensor time, so the state
   // estimator does not bridge the search time with a motion model. The
-  // vehicle may have moved meanwhile: add the motion the estimator observed
-  // since the searched scan (its absolute pose is too uncertain, but not its
-  // relative motion), and the next ICP corrects what remains.
+  // vehicle may have moved meanwhile: add the motion measured by a relative
+  // odometry source since the searched scan, if one is configured, and the
+  // next ICP corrects what remains. Not the state estimator's: before
+  // localization its pose follows the absolute inputs (e.g. GNSS), whose noise
+  // would be taken as motion.
   const double newestStamp = std::max(latest_obs_time_.load(), mrpt::Clock::toDouble(now));
   const double searchLag = newestStamp - mrpt::Clock::toDouble(scan_ref_time);
-  const auto estimatorAtNewest = state_.navstate_fuse->estimated_navstate(
-    mrpt::Clock::fromDouble(newestStamp), params_.publish_reference_frame);
-  if (estimatorAtScan && estimatorAtNewest) {
-    // Only its planar part, as in the search (the vertical one is the least
-    // reliable without precise GNSS altitude), composed in SE(2) to keep the
-    // found z, pitch and roll:
-    const auto motion =
-      mrpt::poses::CPose2D(estimatorAtNewest->pose.mean - estimatorAtScan->pose.mean);
-    const auto carried = mrpt::poses::CPose2D(found.mean) + motion;
+  std::optional<mrpt::poses::CPose2D> motion;
+  if (!gs.motion_odometry_sensor_label.empty()) {
+    std::optional<mrpt::poses::CPose3D> odoAtNewest;
+    double odoNewestStamp = 0;
+    {
+      auto lckImu = mrpt::lockHelper(imu_state_mtx_);
+      // Readings around the scan may have arrived during the search:
+      odoAtScan = pose_history_refreshed_at(
+        state_.global_search_odometry_poses, mrpt::Clock::toDouble(scan_ref_time), odoAtScan,
+        GLOBAL_SEARCH_ODOMETRY_MAX_GAP);
+      // Up to its newest reading, which may be older than the newest sensor
+      // time (a slower or delayed source): the motion until then is still
+      // better than none.
+      const auto & poses = state_.global_search_odometry_poses;
+      if (!poses.empty()) {
+        odoNewestStamp = std::min(newestStamp, poses.rbegin()->first);
+        odoAtNewest = globalSearchOdometryAt(odoNewestStamp);
+      }
+    }
+    if (odoAtScan && odoAtNewest) {
+      // Only its planar part, as in the search, composed in SE(2) to keep the
+      // found z, pitch and roll:
+      motion = planar_motion(*odoAtScan, *odoAtNewest);
+      if (newestStamp - odoNewestStamp > GLOBAL_SEARCH_ODOMETRY_MAX_GAP) {
+        MRPT_LOG_WARN_FMT(
+          "Global search: odometry '%s' ends %.2f s before the end of the search; its motion "
+          "is carried only until then.",
+          gs.motion_odometry_sensor_label.c_str(), newestStamp - odoNewestStamp);
+      }
+    } else {
+      MRPT_LOG_WARN_FMT(
+        "Global search: odometry '%s' does not cover the searched scan; assuming the vehicle "
+        "was still.",
+        gs.motion_odometry_sensor_label.c_str());
+    }
+  }
+  if (motion) {
+    const auto carried = mrpt::poses::CPose2D(found.mean) + *motion;
     MRPT_LOG_INFO_STREAM(
-      "Global search: localized at " << found.mean << " at its scan time; plus the motion "
-                                     << motion << " in the " << searchLag
+      "Global search: localized at " << found.mean << " at its scan time; plus the odometry "
+                                     << "motion " << *motion << " in the " << searchLag
                                      << " s until the end of the search");
     found.mean.x(carried.x());
     found.mean.y(carried.y());
     found.mean.setYawPitchRoll(carried.phi(), found.mean.pitch(), found.mean.roll());
   } else {
-    MRPT_LOG_WARN_STREAM(
+    MRPT_LOG_INFO_STREAM(
       "Global search: localized at "
       << found.mean << " (taken as the pose " << searchLag
-      << " s after its scan, at the end of the search: no state estimator motion to add)");
+      << " s after its scan, at the end of the search: the vehicle is assumed still)");
+    // A vehicle that moved meanwhile would start off by that motion:
+    constexpr double LONG_SEARCH = 1.0;  // [s]
+    if (searchLag > LONG_SEARCH && gs.motion_odometry_sensor_label.empty()) {
+      MRPT_LOG_WARN_FMT(
+        "Global search: the vehicle is assumed still during the %.1f s search. If it may move "
+        "meanwhile, set global_search.motion_odometry_sensor_label "
+        "(MOLA_LO_INIT_GLOBAL_SEARCH_MOTION_ODOMETRY) to a relative odometry source, e.g. wheels.",
+        searchLag);
+    }
   }
 
   handleInitialLocalizationDoInitFromPose(found, true, mrpt::Clock::fromDouble(newestStamp));
