@@ -301,6 +301,16 @@ without an estimate pass through. `MOLA_LO_USE_IMU_BIAS_SOURCE` (default true).
 The GUI Status tab shows the current estimate of the IMU in use
 (`imu_bias_status_lines()`, queried at GUI rate), if there is a bias source.
 
+## Keyframe metadata (the `metadata` comment of each keyframe)
+
+`appendKeyframeMetadataObs()` writes the keys MLO owns (`frame_bbox_min/max`,
+`local_velocity_buffer`, `deskew_twist`, `map_frame_relevel_rotation`) as the "MOLA keyframe
+metadata" (MOLA docs page `simplemap-keyframe-metadata`), through mp2p_icp's
+`set_keyframe_metadata()` / `get_keyframe_metadata()` when available
+(`MP2P_ICP_HAS_KEYFRAME_METADATA`). Other tools add their own keys to the same comment (e.g.
+`place`); every reader and rewriter keeps the keys it does not know. A missing `version` key is
+v1. Changing the layout of an existing key needs a version bump; adding keys does not.
+
 ## Observations attached to simplemap keyframes
 
 `state_.attach_sources` (`KeyframeAttachmentBuffer`, `KeyframeAttachments.h`): one buffer
@@ -341,9 +351,7 @@ which on a legged robot is its joint tree. Off by default; every knob is also
 live in the GUI's "View" tab.
 
 The frames come from `mola::TransformTreeSource`, detected at init via
-`findService<>()` and guarded by `__has_include`
-(`MOLA_HAS_TRANSFORM_TREE_SOURCE`), so this still builds against an older
-`mola_kernel`. The source resolves the poses against the root and does the
+`findService<>()`. The source resolves the poses against the root and does the
 subtree filtering itself (see `mola`'s agents.md); LO only draws.
 
 Snapshots are pulled once per visualization update, at the current scan's
@@ -402,8 +410,14 @@ from a lattice of initial guesses around it (`mola::RelocalizationICP_SE2`,
 yaw too if uncertain, e.g. no IMU), see `doGlobalSearchForInitialPose()`. Only
 an unambiguous best match (`mola::select_relocalization_candidate()`) is
 accepted, and then it resets the state estimator to it, at the newest sensor
-time plus the estimator's planar relative motion since the searched scan (the
-vehicle may move during a long search); otherwise LO reports
+time plus the planar motion since the searched scan measured by
+`global_search.motion_odometry_sensor_label` (a relative source such as wheels:
+the estimator's own pose follows GNSS noise before localization; the ROS 2
+launch file sets it to its external odometry, if any; its pose at the scan is
+read before the search, which may outlast its history, and again after it
+unless the history no longer brackets the scan: `pose_history_refreshed_at()`),
+or assuming the vehicle still if unset or "none" (WARN after a search longer
+than 1 s); otherwise LO reports
 nothing and retries every `retry_period`, around the latest estimator pose
 only if its search is not larger (`search_region()`: the estimator covariance
 can blow up between measurements), or if its mean left the kept region. Searches over `max_initial_guesses` are not
@@ -510,10 +524,8 @@ a separate odom source.
 
 Separately from the dense `navstate_fuse` querying above, `LidarOdometry`
 optionally detects a `mola::SharedKeyframeMap` sink at init
-(`findService<mola::SharedKeyframeMap>()` in `LidarOdometry_Initialize.cpp`,
-guarded by `#if defined(MOLA_HAS_SHARED_KEYFRAME_MAP_SINK)` /
-`__has_include(<mola_kernel/interfaces/SharedKeyframeMap.h>)` so this still
-builds against an older `mola_kernel`). Unlike `navstate_fuse`, this is
+(`findService<mola::SharedKeyframeMap>()` in `LidarOdometry_Initialize.cpp`).
+Unlike `navstate_fuse`, this is
 OPTIONAL: most systems still write their own local `.simplemap` only and
 never have a sink.
 
@@ -565,6 +577,15 @@ after the next pushed keyframe:
 - `invalidateLocalMapRebuild()` (map restart/load/preload, any (re)localization pose,
   re-leveling, a full insertion buffer, and `local_map_generation_` in `reset()`) drops the reference and
   any rebuild in progress. Known gap: those frame changes are not told to the central map.
+- With `visualization.local_map_view` (`MOLA_GUI_LOCAL_MAP_VIEW`), the local map is drawn in a
+  3D view of its own (`VizInterface::create_3d_view_subwindow()`, `MOLA_KERNEL_VIZ_HAS_3D_VIEW_SUBWINDOWS`),
+  at its root (LIO's own frame, no movable frame), with the vehicle and the last scan; after
+  each swap, `showLocalMapBeforeRebuild()` draws the old map tinted, on `worker_viz_rebuild_`
+  (FIFO, since the drop-old map worker could lose it; only the newest pending old map is
+  drawn, so slow renders never pile up behind frequent rebuilds), and
+  `invalidateLocalMapRebuild()` clears it. The view and its pools start in
+  `internalBuildGUI()`, which runs after the first `updateVisualizationLocalMap()`: it
+  clears the main view's copy and forces a redraw into the view.
 
 ## Scan enqueue & overload handling (drop stale, keep freshest)
 
@@ -607,6 +628,70 @@ otherwise depends on the replay rate and on host load. With
 setting still wins), like `MOLA_ASYNC_BACKEND`. For `mola-cli` replays set it in
 the environment; note `time_warp_scale` above ~5 outruns the pipeline, and
 without this the excess simply becomes dropped scans.
+
+### Intentional decimation: `min_time_between_scans` (`MOLA_MIN_TIME_BETWEEN_SCANS`)
+
+Opt-in CPU saving: process 1 of N scans with `(N - 0.5) / F` for an F Hz LiDAR
+(launch argument `min_time_between_scans`). Keep these properties:
+
+- In LO, not the inputs: covers the bridge, every dataset reader and the CLI,
+  and other consumers still get every scan.
+- The gate runs after `consumePendingImu()` (a skipped scan's IMU still feeds
+  de-skew and gravity) and before `preprocessScan()` (skipping is ~free).
+- Time-based, in sensor time, against the last processed scan of that label:
+  deterministic, jitter tolerant, self-correcting after a lost frame (a
+  counter would drift out of phase across multiple LiDARs).
+- Counted in `min_time_skipped_count_` (diagnostics, run totals), not in the
+  drop stats.
+- Keep the gap well under the estimators' `max_time_to_use_velocity_model`
+  (0.75 s shipped). With `simple` and direct `map -> base_link`, `/tf` is only
+  as fresh as the last processed scan; REP-105 is re-broadcast by the bridge.
+
+Measured (offline CLI, one core per run; 22 IMU sequences of Oxford Spires,
+GrandTour, FoMo and a wheeled robot, both estimators; KITTI and Oxford
+LiDAR-only):
+
+- With an IMU, 1 of 2 is neutral everywhere (worst APE ratio 1.18) for 35-45%
+  less process CPU. 1 of 3 / 1 of 4 save 50-70%, but broke registration
+  on bodleian-library-02, a marginal scene: the larger steps, not the motion,
+  tip it over (quality sags for seconds before failing).
+- Without an IMU, hand-held fails at 1 of 2 (fast turns defeat the
+  constant-velocity guess); KITTI is fine at 1 of 2 and fails at 1 of 3.
+- Offline runs are deterministic: repeats are bit-identical, so use start
+  offsets (`--skip-first-n`) to measure run-to-run sensitivity.
+
+### Adaptive decimation: `adaptive_decimation` (`MOLA_ADAPTIVE_DECIMATION`)
+
+Opt-in (ROS 2 launch argument `adaptive_decimation`; 3D pipelines only, via
+`blocks/inputs.yaml`), on top of `min_time_between_scans`; the logic is the standalone
+`mola::AdaptiveDecimation` (`AdaptiveDecimation.h`, unit tested), fed from
+`consumePendingImu()` (gyroscope) and the ICP result (quality). A scan is
+skipped only if, by the next scan, rotation (integrated gyroscope: fresh, it
+covers this scan's sweep), distance (estimator speed x gap), skipped count and
+time gap stay within budget. Every scan is processed after a rejected
+registration, for `quality_hold_time` after a quality below `min_quality_ratio`
+x its recent median, after a scan dropped before registration,
+and without gyroscope coverage of the sweep (`require_gyro`). The speed comes
+from the estimator twist only when the last registration used the motion model
+(`last_motion_model_used`), so not right after a (re)localization.
+
+- State: `MethodState::adaptive_decimation`, only touched by the LiDAR worker
+  with `state_mtx_` held. Counters `adaptive_skipped_count_` (diagnostics key
+  `adaptive_skipped_scans`) and `adaptive_process_reasons_` (run totals), both
+  since construction.
+- Sensor data only: deterministic offline. Ignored with several LiDARs, and without
+  `gyro_rotation_prior` (warning at init): the rotation of the skipped scans only reaches ICP
+  through that prior. Without it, a hand-held rig broke on 4/8 sequences (the sensor rocks while
+  walking, the net rotation stays under budget, the initial guess misses it).
+- Why the quality hold: the one IMU failure of fixed 1 of 3 was geometry, not
+  motion (ordinary turn rates); quality sagged for ~5 s before it broke.
+- Why `require_gyro`: the estimator twist is one processed scan old; LiDAR-only
+  hand-held runs failed with it even at 3 deg budgets. On KITTI (car),
+  `require_gyro=false` with `max_distance` 2.5 m kept 75% of scans, neutral.
+- Measured with the defaults (8 deg, 1.5 m, 3 skipped, 0.45 s, 0.97 / 2 s): 22
+  IMU sequences, both estimators, kept 26-36% of scans with no failure (worst
+  APE ratio 1.28, RPE 1.23, at the start-offset noise floor); without the
+  quality hold, looser budgets broke bodleian-library-02 like fixed 1 of 3.
 
 ## `processLidarScan()` stages; read-ahead in the offline CLI
 
@@ -760,7 +845,7 @@ the map frame (centimeters to meters, degrees), so it is one tie-breaking
 residual against thousands of pairings. Where the scene does not constrain a
 rotation (yaw with few distinctive structures in view) ICP slides, and the slide
 enters the local map, which then agrees with the next wrong registrations. With
-`gyro_rotation_prior.enabled` (`pipelines/blocks/acceptance.yaml`, on by
+`gyro_rotation_prior.enabled` (`pipelines/blocks/acceptance.yaml`, off by
 default; inert without IMU readings), `consumePendingImu()` integrates the bias-corrected gyroscope, in the
 vehicle frame, into `state_.gyro_attitude` (restarted on reading gaps), and
 `applyGyroRotationPrior()` sets the rotation of the ICP initial guess and prior
@@ -773,6 +858,13 @@ Ground robot, map-less, smoother with gyro-only preintegration: a 100 s yaw slid
 run without degeneracy unchanged. Default-on check: Oxford Spires 13 sequences x 3
 starts APE geomean 0.98-0.99 (simple and smoother; it also removed one divergent
 run), GrandTour 10 missions neutral (0.998 / 1.004).
+Back to OFF by default after an A/B on 37 IMU sequences (same build, prior on / off, two start
+offsets): hand-held in a large building x0.42-0.67 APE (smoother), Oxford and GrandTour neutral,
+a few sequences worse (up to x1.8), and a private hand-held rig (MEMS gyro bias ~0.7 deg/s at
+rest, no bias source) broken on 8/8 sequences (x6 to x1400 APE; maps with doubled walls,
+1.2-2.7x the occupied voxels). Raising `sigma_deg_per_s` to 5 removes most of the
+harm but also most of the gains. The prior uses raw readings unless an IMU bias source is active
+(smoother `imu_bias_tracking`, off by default); turning that on did not fix the rig.
 Refusing whole registrations on a LIO vs gyro
 disagreement instead was tried and dropped: a sliding window only bounds the
 drift rate, longer ones need the gyro bias first, and without a gyro-aware
@@ -1310,7 +1402,81 @@ it the accelerometer's own error (0.3-1.4 deg) is integrated along the path.
 Readings beyond `max_tilt` (5 deg), or with gravity pointing down, are
 ignored, not gated: they come from a failing trajectory attitude (seen at
 25-100 deg off gravity), and restarting the filter into them bends the whole
-path.
+path. Up readings (below) have their own limit, `max_up_tilt` (15 deg,
+`-walls-max-tilt`): they are measured on the structure, and a ground robot's
+LIO frame can tilt 5-13 deg, which the accelerometer's limit rejected. Beyond
+`max_tilt` they are taken only while the latest accelerometer reading is
+beyond it too (`max_up_tilt_needs_accelerometer`): on a quarry, walls-only
+readings of rock faces said 5-15 deg on a level frame. A weak gravity reading
+(a failing attitude) is no such agreement. So before the first accelerometer
+reading they are held to `max_tilt`, and with `-walls-only` too, unless
+`-walls-max-tilt` is given: only there (no accelerometer) an explicit limit
+needs no agreement. `tilt()` is in tangents; the correction rotates by
+atan(|tilt|).
+
+`--output-fused-gravity-leveled-walls` (or `-walls-only`, without the
+accelerometer) adds readings of up from plumb walls and level floors:
+`mola::WallUpReader` holds the de-skewed scans inserted into the local map over
+the last `-walls-window` s (`LidarOdometry::setLocalMapScanCallback()`, called
+after the simplemap update, exceptions caught; scans that are not de-skewed
+are skipped) and every `-walls-period` s, if a new scan arrived, runs
+mp2p_icp's `estimate_up_from_normals()` (needs
+`MP2P_ICP_HAS_ESTIMATE_UP_COVARIANCE`; readings whose covariance is not
+reliable are dropped, and the covariance is inflated by window/period, the
+overlap of consecutive windows). `GravityLeveler::add_up_reading()` takes them
+with their covariance (non-finite or non-PSD ones count as implausible): they
+observe the tilt directly, no body-frame term. While one is recent
+(`up_reading_hold`) the deadband is `up_reading_deadband` (0) and the random
+walk `up_reading_random_walk`; afterwards the deadband ramps back to
+`deadband` over `up_reading_ramp`. Keep the wall window short: a trailing
+window lags the wander by half its length. On a legged platform the
+accelerometer's dynamics degrade the walls' estimate: `-walls-only` there,
+where the deadband stays at the walls' one so the correction never fades.
+The walls options fail at startup when `localMapScansAreDeskewed()` is false
+(no early de-skew stage that compensates motion, or twist optimization
+without an IMU de-skew): raw rotating scans bend their walls with the motion,
+so no reading could ever be taken. `-walls-period` must be > 0; the hold's
+end splits the random walk of a prediction interval between the walls' and
+the accelerometer's rates.
+WallUpReader takes no reading from a window whose walls do not confirm its
+floors: walls alone and floors alone more than `max_walls_floors_angle` apart
+(2 deg, `-walls-max-walls-floors-deg`; counted as `floors_contradicted`), or
+walls alone that do not give up (a single facade, open ground;
+`floors_unconfirmed`). Sloped lawns and the rock faces of a quarry pass the
+covariance checks and are wrong. It needs `MP2P_ICP_HAS_UP_REFERENCES_CHECK`
+(mp2p_icp >= 3.3.0): without it CMake and the CLI warn and nothing is
+dropped (`WallUpReader::checks_walls_against_floors()`).
+Wall readings carry their place (the mean position of the window's scans) and
+GravityLeveler keeps those the filter accepted by place: a pose within
+`up_reading_place_radius` (5 m horizontally, `-walls-place-radius`, 0: by
+time only) and `up_reading_place_max_dz` (1.5 m vertically: another floor is
+another place, it carries its own tilt error) of some is leveled with those
+(Gaussian-weighted) instead of with the filter's state, fading into it toward
+their edge, and the walls' deadband holds while it is. The frame's tilt depends on where the odometry is in its map; a
+correction by time is applied a trailing window late and, on revisits (no new
+local-map scans), held from elsewhere, and on a college walk that made the
+path climb 8 m. Rejected readings are not kept: at vehicle speed a place has
+one or two readings, and an outlier among them bent the revisit by 0.26 m.
+Positions are corrected by re-integrating the path, so two visits of a place
+split in height by the line integral of the correction in between (60-130 cm
+on college walks, floors doubled on stairs). With the walls modes
+`revisit_radius` (1 m, `-walls-revisit-radius`, 0: off; `revisit_fade` = 5x)
+keeps the first visit of every cell (radius/2 wide, max_dz/2 high) with its
+output offset and applied tilt; a pose within the radius, on the same floor
+and more than 2 fades of path later takes them, weighted linearly down to
+zero at the fade, and moves toward them linearly in that weight. Never
+replacing the first visit keeps laps from chaining; gating by path, not time,
+keeps slow passes and stops from revisiting themselves. Accelerometer-only
+leveling does not use it.
+`up_reading_warmup` (0 s, `-walls-warmup`, opt-in) ignores the first wall
+readings: for runs that start level, where the first places can only add their
+own error (a 1 deg start lean cost 0.6 m on a level walk); a run that starts
+tilted keeps that tilt for as long, so it is off by default.
+`--output-simplemap-gravity-leveled` (explicit; needs the fused path in the
+odometry frame) moves each keyframe of `--output-simplemap` by the path's
+correction at its "metadata" stamp (`mola::level_simplemap_keyframes()`); a
+simplemap the odometry saves itself and `--output-tum-path` are never
+leveled.
 
 ## Reproducible odometry evaluation
 
@@ -1461,10 +1627,12 @@ pipeline YAML, not read directly in C++.)
 | `MOLA_LO_DEBUG_ICP_QUALITY` | bool | false | `module/src/LidarOdometry_ProcessScan.cpp` | Trace ICP quality metrics per scan |
 | `MOLA_ICP_PRIOR_WEIGHT` | double | 1.0 (no change) | `pipelines/lidar3d-gicp.yaml` | Multiplies the information matrix of the pose prior handed to the ICP solver. The prior is one residual against as many residuals as there are pairings, so at unit weight it breaks ties rather than constraining anything. Raise it where the motion source is worth more than a single point pairing |
 | `MOLA_MAX_REGISTRATION_MAHALANOBIS` | double | 0 (off) | `pipelines/lidar3d-gicp.yaml` | Largest distance, in sigmas of the state estimator's predicted pose covariance, that a registration may sit from that prediction and still be accepted. Only meaningful if the estimator reports an honest covariance: a filter whose covariance is dominated by a constant floor can make the statistic poorly reflect the actual prediction error. A rejection here does not count as a bad ICP, so it cannot trigger the sustained-failure recovery path |
-| `MOLA_GYRO_ROTATION_PRIOR` / `_SIGMA_DEG` / `_SIGMA_DEG_PER_S` | bool / double / double | true / 0.05 / 0.5 | `pipelines/blocks/acceptance.yaml` | ICP prior rotation from the last registered pose and the gyroscope (see "Gyroscope rotation prior for ICP") |
+| `MOLA_GYRO_ROTATION_PRIOR` / `_SIGMA_DEG` / `_SIGMA_DEG_PER_S` | bool / double / double | false / 0.05 / 0.5 | `pipelines/blocks/acceptance.yaml` | ICP prior rotation from the last registered pose and the gyroscope (see "Gyroscope rotation prior for ICP") |
 | `MOLA_LO_REG_GATE_LOG` | string | (empty = off) | `module/src/LidarOdometry_ProcessScan.cpp` | Path to a TSV dump, one row per scan: correction, predicted and ICP sigmas, and the Mahalanobis statistic, for choosing the threshold above from data. Same idiom as `MOLA_LO_MAP_GATE_LOG` |
 | `MOLA_LO_DISABLE_VERSION_CHECK` | bool | false | `module/src/LidarOdometry_Main.cpp` | Skips the daily online check for a newer release. Set in CI, so test coverage does not depend on network timing |
 | `MOLA_DROP_STALE_SCANS` | bool | true | all `pipelines/*.yaml` | false = lossless input queue (producer blocks instead of the queue evicting the older scan). `mola-lidar-odometry-cli` defaults it to false |
+| `MOLA_MIN_TIME_BETWEEN_SCANS` | double | 1e-3 (0 in `extras/lidar3d-kissicp-like.yaml`) | all `pipelines/*.yaml` | Intentional decimation: skip scans closer than this [s] to the last processed one (see "Intentional decimation") |
+| `MOLA_ADAPTIVE_DECIMATION` | bool | false | `pipelines/blocks/inputs.yaml` | Motion and quality driven decimation (see "Adaptive decimation"). Budgets: `_MAX_ROTATION_DEG` (8), `_MAX_DISTANCE` (1.5 m), `_MAX_SKIPPED` (3), `_MAX_TIME_GAP` (0.45 s), `_REQUIRE_GYRO` (true), `_MIN_QUALITY_RATIO` (0.97), `_QUALITY_HOLD_TIME` (2.0 s) |
 | `MOLA_CAMERA_TOPIC_0` / `_1` / `_2` | string | (empty = off) | `apps/mola-lidar-odometry-cli.cpp` | Rosbag camera topics to publish, for a `--module` front-end or simplemap keyframes |
 | `MOLA_CAMERA_LABEL_0` / `_1` / `_2` | string | `image_0` / `image_1` / `image_2` | `apps/mola-lidar-odometry-cli.cpp` | Sensor labels for the topics above |
 | `MOLA_SIMPLEMAP_ATTACH_LABEL` | string | (empty = off) | `pipelines/blocks/simplemap.yaml` | Sensor label regex of observations (e.g. images) stored in simplemap keyframes |
@@ -1503,6 +1671,14 @@ We use colcon, the ROS2 build tool, and mola_common with utility cmake helpers.
 `CMakeLists.txt` sets CMP0148 to OLD before the test dependencies: on Humble,
 `launch_testing_ament_cmake` pulls in a `python_cmake_module` that still uses
 `FindPythonInterp`, which CMake >= 3.27 removed (e.g. a pip-installed CMake).
+
+- **ABI and versions**: shared libraries get the SOVERSION `MAJOR.MINOR` of `package.xml`, so a
+  patch release must keep the ABI. Changing the layout of a public type (data members added,
+  removed or reordered, virtual functions) or an exported signature needs a minor bump
+  (`catkin_prepare_release --bump minor`): otherwise packages built against the previous patch
+  release load the new library and silently corrupt memory (e.g. a struct grown by the library
+  overruns the caller's stack copy).
+- **Compatibility gates:** when code is gated by a header check, feature macro or version test (`__has_include`, `*_HAS_*`, `MRPT_VERSION >= ...`) only so it builds against dependency versions already released in the active ROS 2 distros, add it to "Compatibility gates" below (gate, dependency, first version with it, date). About once a month, check whether every active (non-EOL) ROS 2 distro ships that version (`ros/rosdistro` `<distro>/distribution.yaml`, then the binary sync); once all do, delete the fallback code and the entry.
 
 ## Testing
 
@@ -1544,3 +1720,28 @@ We use colcon, the ROS2 build tool, and mola_common with utility cmake helpers.
 - Use American spelling.
 - Use anonymous namespaces instead of static.
 
+## Compatibility gates
+
+Last checked 2026-11-30, against the binary sync of humble, jazzy, kilted (active until its EOL is
+announced) and lyrical, and rosdistro for rolling (no synced binaries for its platform yet).
+MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versions are dead code.
+
+| Gate | Used in | Provided by | First version | Added | In all active distros |
+|---|---|---|---|---|---|
+| `__has_include(<mola_kernel/interfaces/ImuBiasSource.h>)` (`MOLA_LO_HAS_IMU_BIAS_SOURCE`) | `LidarOdometry.h`, `ImuBiasCorrection.h`, `LidarOdometry_{Initialize,SensorCallbacks,GUI}.cpp`, `test_imu_bias_correction.cpp` | mola_kernel | 3.5.0 | 2026-11-04 | no: jazzy (3.4.0), lyrical (3.3.0) |
+| `__has_include(<mola_kernel/interfaces/LocalMapCorrectionSource.h>)` (`MOLA_LO_HAS_LOCAL_MAP_REBUILD`) | `LidarOdometry.h`, `LidarOdometry_{LocalMapRebuild,Main,MapServer,Initialize,ProcessScan,InitialLocalization}.cpp`, `test_local_map_rebuild.cpp` | mola_kernel | 3.5.0 | 2026-11-04 | no: jazzy (3.4.0), lyrical (3.3.0) |
+| `__has_include(<mola_kernel/utils/parallelism.h>)` | `apps/mola-lidar-odometry-cli.cpp` | mola_kernel | 3.4.0 | 2026-10-30 | no: lyrical (3.3.0) |
+| `MOLA_KERNEL_NAVSTATE_FILTER_HAS_FUSE_POSE_DEFERRED` | `LidarOdometry_ProcessScan.cpp` | mola_kernel | 3.5.0 | 2026-11-04 | no: jazzy (3.4.0), lyrical (3.3.0) |
+| `MOLA_KERNEL_NAVSTATE_FILTER_HAS_RESET_MOTION` | `LidarOdometry_ProcessScan.cpp`, `test_relocalization_request.cpp` | mola_kernel | 3.5.0 | 2026-11-10 | no: jazzy (3.4.0), lyrical (3.3.0) |
+| `MOLA_RELOCALIZATION_HAS_CANDIDATES` | `LidarOdometry_InitialLocalization.cpp`, `test_initial_global_search.cpp` | mola_relocalization | 3.4.0 | 2026-10-13 | no: lyrical (3.3.0) |
+| `MOLA_RELOCALIZATION_HAS_ABORT` | `LidarOdometry_InitialLocalization.cpp` | mola_relocalization | 3.5.0 | 2026-11-02 | no: jazzy (3.4.0), lyrical (3.3.0) |
+| `__has_include(<mola_state_estimation_smoother/Parameters.h>)`, `MOLA_STATE_ESTIMATION_SMOOTHER_HAS_ORIENTATION_GAUGE` | `test_initial_global_search.cpp` | mola_state_estimation_smoother | 3.1.0 | 2026-10-13 | no: lyrical (3.0.2) |
+| `__has_include(<mp2p_icp/LearnedCovarianceEstimator.h>)` (`MOLA_LO_HAS_MP2P_LEARNED_COVARIANCE`) | `LidarOdometry.h`, `LidarOdometry_{Initialize,ProcessScan,LearnedCovariance}.cpp` | mp2p_icp | 3.2.0 | 2026-11-04 | no: jazzy (3.1.0), lyrical (3.0.0) |
+| `MP2P_ICP_HAS_COVARIANCE_YPR_CONVERSIONS` | `IcpPrior.cpp`, `test_icp_prior.cpp` | mp2p_icp | 3.1.0 | 2026-10-25 | no: lyrical (3.0.0) |
+| `MP2P_ICP_HAS_PARAMETER_SOURCE_HAS_VARIABLE` | `LidarOdometry_AdaptiveVariables.cpp` | mp2p_icp | 3.1.0 | 2026-10-24 | no: lyrical (3.0.0) |
+| `MP2P_ICP_HAS_RENDER_HIDE_BACK_FACING` | `LidarOdometry_GUI.cpp` | mp2p_icp | 3.1.0 | 2026-10-27 | no: lyrical (3.0.0) |
+| `__has_include(<mp2p_icp_filters/estimate_up_from_normals.h>)` | `WallUpReader.cpp`, `test_wall_up_reader.cpp` | mp2p_icp | 3.1.0 | 2026-11-26 | no: lyrical (3.0.0) |
+| `MP2P_ICP_HAS_ESTIMATE_UP_COVARIANCE`, `MP2P_ICP_HAS_UP_REFERENCES_CHECK` | `WallUpReader.cpp`, `CMakeLists.txt` (warnings), `test_wall_up_reader.cpp` | mp2p_icp | unreleased (after 3.2.1) | 2026-11-26 | no: not released yet |
+| `MRPT_VERSION < 0x030600` | `LidarOdometry_LocalMapRebuild.cpp` | MRPT | 3.6.0 | 2026-11-04 | no: lyrical (3.3.1) |
+| `MRPT_HAS_METRIC_MAP_POINTS_VIEW` and `asPointsMapView` (grep of both headers) | `test/CMakeLists.txt` | MRPT, mola_metric_maps | 3.5.3, 3.4.0 | 2026-10-16 | no: lyrical (MRPT 3.3.1, mola 3.3.0) |
+| `__has_include(<mp2p_icp/keyframe_metadata.h>)`, `MP2P_ICP_HAS_KEYFRAME_METADATA` | `LidarOdometry_{ProcessScan,LocalMapRebuild}.cpp`, `SimplemapLeveling.cpp` | mp2p_icp | mp2p_icp 3.3.0 (unreleased) | 2026-11-30 | no |

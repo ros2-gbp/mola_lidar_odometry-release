@@ -242,9 +242,7 @@ void LidarOdometry::publishMetricMapGeoreferencingData()
     mola::Georeferencing georef;
     georef.geo_coord = g.geo_coord;
     georef.T_enu_to_map = g.T_enu_to_map;
-#if defined(MOLA_KERNEL_NAVSTATE_FILTER_HAS_GEO_REFERENCE)
     state_.navstate_fuse->set_geo_reference(georef);
-#endif
   }
 
   // This will publish geo-ref data via mola_kernel API as mrpt_nav_interfaces::msg::GeoreferencingMetadata
@@ -283,6 +281,8 @@ void LidarOdometry::onPublishDiagnostics()
   diagValues["average_process_time"] = st->average_process_time;
   diagValues["dropped_frames_ratio"] = getDropStats();
   diagValues["invalid_inputs"] = invalid_input_count_.load();
+  diagValues["min_time_skipped_scans"] = min_time_skipped_count_.load();
+  diagValues["adaptive_skipped_scans"] = adaptive_skipped_count_.load();
   diagValues["parameters"] = getModuleParameters();
 
   DiagnosticsOutput diag;
@@ -293,7 +293,6 @@ void LidarOdometry::onPublishDiagnostics()
   module_publish_diagnostics(diag);
 }
 
-#if MOLA_HAS_DIAGNOSTICS_PROVIDER
 namespace
 {
 mola::DiagnosticKeyValue kv_d(const std::string & key, double value, int precision = 3)
@@ -375,6 +374,8 @@ void LidarOdometry::getDiagnostics(std::vector<mola::DiagnosticStatusMsg> & stat
     s.values.push_back(kv_d("last_obs_age_sec", lastObsAgeSec));
     s.values.push_back(kv_d("dropped_ratio", droppedRatio));
     s.values.push_back(kv_u("invalid_inputs", invalid_input_count_.load()));
+    s.values.push_back(kv_u("min_time_skipped_scans", min_time_skipped_count_.load()));
+    s.values.push_back(kv_u("adaptive_skipped_scans", adaptive_skipped_count_.load()));
     status.push_back(std::move(s));
   }
 
@@ -487,6 +488,5 @@ void LidarOdometry::getDiagnostics(std::vector<mola::DiagnosticStatusMsg> & stat
     status.push_back(std::move(s));
   }
 }
-#endif  // MOLA_HAS_DIAGNOSTICS_PROVIDER
 
 }  // namespace mola
