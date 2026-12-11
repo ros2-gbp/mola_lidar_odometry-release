@@ -27,6 +27,7 @@
 #include <mrpt/config/CConfigFile.h>
 #include <mrpt/config/CConfigFileMemory.h>
 #include <mrpt/containers/yaml.h>
+#include <mrpt/core/bits_math.h>
 #include <mrpt/core/get_env.h>
 #include <mrpt/core/initializer.h>
 #include <mrpt/io/lazy_load_path.h>
@@ -145,6 +146,21 @@ void LidarOdometry::shutdownCleanup()
         state_.registration_icp_rejected, pctRejected);
     }
 
+#if defined(MOLA_LO_HAS_IMU_BIAS_SOURCE)
+    {
+      auto lckImu = mrpt::lockHelper(imu_state_mtx_);
+      if (const auto & tot = imu_bias_totals_; tot.readings > 0) {
+        const double n = static_cast<double>(tot.readings);
+        MRPT_LOG_INFO_FMT(
+          "Run totals: imu_bias_readings=%zu gyro_bias_mean=%.4f gyro_bias_max=%.4f deg/s "
+          "acc_bias_mean=%.4f acc_bias_max=%.4f acc_bias_last=[%.4f %.4f %.4f] acc_bias_removed=%s",
+          tot.readings, mrpt::RAD2DEG(tot.sum_gyro_norm / n), mrpt::RAD2DEG(tot.max_gyro_norm),
+          tot.sum_acc_norm / n, tot.max_acc_norm, tot.last_acc.x, tot.last_acc.y, tot.last_acc.z,
+          params_.remove_imu_acc_bias ? "true" : "false");
+      }
+    }
+#endif
+
     if (state_.point_time_outlier_scans > 0) {
       MRPT_LOG_WARN_FMT(
         "Run totals: point_time_outliers: %zu scans, %zu points dropped",
@@ -155,6 +171,12 @@ void LidarOdometry::shutdownCleanup()
       MRPT_LOG_WARN_FMT(
         "Run totals: implausible_predictions=%zu stall_recoveries=%zu",
         state_.motion_model_implausible, state_.stall_recoveries);
+    }
+
+    if (state_.sparse_scan_refilters > 0) {
+      MRPT_LOG_WARN_FMT(
+        "Run totals: sparse_scan_refilters=%zu (scans filtered again with their own radius)",
+        state_.sparse_scan_refilters);
     }
 
     if (const auto nInvalid = invalid_input_count_.load(); nInvalid > 0) {
@@ -310,30 +332,56 @@ void LidarOdometry::reset()
   initialize(lastInitConfig_);
 }
 
-void LidarOdometry::flushPendingLidarScans()
+void LidarOdometry::flushPendingLidarScans(const std::function<void()> & onEachScanDone)
 {
   using namespace std::chrono_literals;
 
-  // Infinity: release regardless of IMU coverage. The scans are waiting for
-  // data that will never arrive, so the alternative is to discard them.
-  {
-    auto fut = releaseLidarScansToWorker(std::numeric_limits<double>::infinity());
+  // Releases up to `maxScans` waiting scans, regardless of IMU coverage, and
+  // blocks until the worker is idle. Infinity as the coverage time: the scans are
+  // waiting for data that will never arrive, so the alternative is to discard
+  // them.
+  const auto releaseAndWait = [this](std::size_t maxScans) {
+    {
+      auto fut = releaseLidarScansToWorker(std::numeric_limits<double>::infinity(), maxScans);
 
-    if (fut.valid()) {
-      try {
-        fut.get();
-      } catch (const std::future_error &) {
-        // The pool discarded the task under its "keep freshest" policy, which
-        // breaks the promise. Nothing to wait for then.
+      if (fut.valid()) {
+        try {
+          fut.get();
+        } catch (const std::future_error &) {
+          // The pool discarded the task under its "keep freshest" policy, which
+          // breaks the promise. Nothing to wait for then.
+        }
       }
+      // The future goes out of scope here: a held future keeps the callable of
+      // a discarded task, hence its busy token, alive.
     }
-    // The future goes out of scope here: a held future keeps the callable of
-    // a discarded task, hence its busy token, alive.
+
+    // Anything else still in flight:
+    while (isBusy()) {
+      std::this_thread::sleep_for(1ms);
+    }
+  };
+
+  // Lossless mode processes every waiting scan: one at a time, so the caller
+  // can see the state each one leaves.
+  if (onEachScanDone && !params_.drop_stale_scans) {
+    for (;;) {
+      {
+        auto lck = mrpt::lockHelper(worker_lidar_wait_for_imu_list_mtx_);
+        if (worker_lidar_wait_for_imu_list_.size() == 0) {
+          break;
+        }
+      }
+      releaseAndWait(1);
+      onEachScanDone();
+    }
+    return;
   }
 
-  // Anything else still in flight:
-  while (isBusy()) {
-    std::this_thread::sleep_for(1ms);
+  releaseAndWait(std::numeric_limits<std::size_t>::max());
+
+  if (onEachScanDone) {
+    onEachScanDone();
   }
 }
 
