@@ -9,8 +9,8 @@
 # its pipeline needs different tuning; see this repo's agents.md,
 # "Non-repetitive (solid-state) LiDARs".
 #
-# base_link is the Xsens IMU (identity pose); the Velodyne sits at the
-# T_xsens_vlp16 offset below. That is the launch file's own convention, not
+# base_link is the Xsens IMU (identity pose); each LiDAR sits at its own
+# T_xsens_* offset below. That is the launch files' own convention, not
 # the dataset's top-level README, which names a different base_link.
 #
 # Wheel odometry (/odom) lives in the SAME bag and is fused when
@@ -55,7 +55,9 @@ mola_lo_profile_resolve() {
 
   : "${MOLA_DESKEW_METHOD:=MotionCompensationMethod::IMU}"
   : "${MOLA_IGNORE_NO_POINT_STAMPS:=false}"
-  export MOLA_DESKEW_METHOD MOLA_IGNORE_NO_POINT_STAMPS
+  # Take the initial pitch and roll from the IMU, as the other LIO profiles do:
+  : "${MOLA_LO_INITIAL_LOCALIZATION_METHOD:=InitLocalization::PitchAndRollFromIMU}"
+  export MOLA_DESKEW_METHOD MOLA_IGNORE_NO_POINT_STAMPS MOLA_LO_INITIAL_LOCALIZATION_METHOD
 
   # No decimation-tuning overrides here on purpose (2026-08-18,
   # lio/03_accuracy_pipeline.md §0.4): the KITTI/Oxford voxel/stride/k_cov
@@ -90,6 +92,36 @@ mola_lo_profile_resolve() {
   : "${MOLA_INCREMENTAL_MAP_ASYNC_REBUILD:=false}"
   export MOLA_LOCALMAP_CLASS MOLA_INCREMENTAL_MAP_ASYNC_REBUILD
 
+  # Map: besides the point map, a map of per-voxel surface statistics
+  # (lidar3d-gicp-dual-cells.yaml). GICP keeps registering its points against
+  # the point map, and a second matcher pairs one point per 1 m voxel (the one
+  # closest to the average of 0.25 m representatives) with the planar cells
+  # around it. The cells are fed from that same 0.25 m layer, also between
+  # keyframes, and a point whose own cell is not active stays unpaired
+  # instead of falling back to a neighbor cell.
+  # The point map is still the one chosen by MOLA_LOCALMAP_CLASS above.
+  # Lower APE than the single point map over this dataset's sequences, with
+  # either state estimator, and the largest change repeats under perturbed
+  # estimator settings.
+  # MOLA_MAP_MODE=default restores the single point map pipeline.
+  : "${MOLA_MAP_MODE:=dual-cells}"
+  export MOLA_MAP_MODE
+  if [ "$MOLA_MAP_MODE" = "dual-cells" ]; then
+    # With MOLA_MAP_MODE=dual-cells: the dual pipeline and its cell options.
+    : "${MOLA_ODOMETRY_PIPELINE_YAML:=$MOLA_LO_PIPELINES_DIR/lidar3d-gicp-dual-cells.yaml}"
+    : "${MOLA_CELLS_FEED:=between}"
+    : "${MOLA_CELLS_NEIGHBOR_FALLBACK:=false}"
+    : "${MOLA_CELLS_SCAN_SIDE:=keypoints}"
+    export MOLA_ODOMETRY_PIPELINE_YAML MOLA_CELLS_FEED MOLA_CELLS_NEIGHBOR_FALLBACK
+    export MOLA_CELLS_SCAN_SIDE
+    if [ "$MOLA_CELLS_SCAN_SIDE" = "keypoints" ]; then
+      # Only the keypoints scan side builds this 0.25 m layer; the other scan
+      # sides keep the pipeline's own map input.
+      : "${MOLA_CELLS_MAP_INPUT_LAYER:=cells_keypoints_fine}"
+      export MOLA_CELLS_MAP_INPUT_LAYER
+    fi
+  fi
+
   if [ "$use_livox" -eq 1 ]; then
     MOLA_LO_LAUNCH_FILE=lidar_odometry_from_botanicgarden_livox.yaml
     : "${MOLA_LIDAR_TOPIC:=/livox/lidar}"
@@ -105,16 +137,27 @@ mola_lo_profile_resolve() {
   : "${MOLA_IMU_TOPIC:=/imu/data}"
   export MOLA_LIDAR_TOPIC MOLA_IMU_TOPIC
 
-  # base_link is the Xsens IMU, at identity; the Velodyne at T_xsens_vlp16.
+  # base_link is the Xsens IMU, at identity; the Velodyne at T_xsens_vlp16,
+  # the Livox at T_xsens_livox = T_xsens_vlp16 * T_vlp16_livox (both from
+  # calib/extrinsics/calib_chain.yaml; x y z in m, yaw pitch roll in deg).
   # Only consumed by the offline path and the generic launch files: the two
   # dataset-specific launch files above carry the same values themselves.
   : "${MOLA_TF_BASE_LINK:=xsens}"
-  : "${LIDAR_POSE_X:=0.0584868}"
-  : "${LIDAR_POSE_Y:=0.0084042}"
-  : "${LIDAR_POSE_Z:=0.1689155}"
-  : "${LIDAR_POSE_YAW:=-1.448155}"
-  : "${LIDAR_POSE_PITCH:=0.097462}"
-  : "${LIDAR_POSE_ROLL:=0.444791}"
+  if [ "$use_livox" -eq 1 ]; then
+    : "${LIDAR_POSE_X:=0.1369218}"
+    : "${LIDAR_POSE_Y:=0.0011730}"
+    : "${LIDAR_POSE_Z:=-0.0076735}"
+    : "${LIDAR_POSE_YAW:=-0.235134}"
+    : "${LIDAR_POSE_PITCH:=-0.506113}"
+    : "${LIDAR_POSE_ROLL:=-0.294598}"
+  else
+    : "${LIDAR_POSE_X:=0.0584868}"
+    : "${LIDAR_POSE_Y:=0.0084042}"
+    : "${LIDAR_POSE_Z:=0.1689155}"
+    : "${LIDAR_POSE_YAW:=-1.448155}"
+    : "${LIDAR_POSE_PITCH:=0.097462}"
+    : "${LIDAR_POSE_ROLL:=0.444791}"
+  fi
   : "${MOLA_USE_FIXED_LIDAR_POSE:=true}"
   : "${IMU_POSE_X:=0}" ; : "${IMU_POSE_Y:=0}" ; : "${IMU_POSE_Z:=0}"
   : "${IMU_POSE_YAW:=0}" ; : "${IMU_POSE_PITCH:=0}" ; : "${IMU_POSE_ROLL:=0}"

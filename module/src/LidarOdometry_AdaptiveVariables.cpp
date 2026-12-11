@@ -215,11 +215,7 @@ void LidarOdometry::updatePipelineDynamicVariables(const mrpt::Clock::time_point
   state_.parameter_source.updateVariable("ICP_ITERATION", 0);
 
   const auto ensureVarIsDefined = [&](const std::string & varName) {
-#if defined(MP2P_ICP_HAS_PARAMETER_SOURCE_HAS_VARIABLE)
     if (!state_.parameter_source.hasVariable(varName)) {
-#else
-    if (!state_.parameter_source.getVariableValues().count(varName)) {
-#endif
       state_.parameter_source.updateVariable(varName, 0);
     }
   };
@@ -271,7 +267,6 @@ void LidarOdometry::doUpdateAdaptiveThreshold()
 
   const double ALPHA = params_.adaptive_threshold.alpha;
   const double KP = params_.adaptive_threshold.kp;
-  ASSERT_(KP > 0.0);  // any positive gain is valid
 
   // Additive P-controller: positive error → increase sigma
   const double error =
@@ -437,6 +432,47 @@ bool LidarOdometry::doUpdateEstimatedObservationRadius(const mp2p_icp::metric_ma
     "Estimated observation radius could NOT be updated, no points layer "
     "found in observation metric_map_t");
   return false;
+}
+
+std::optional<double> LidarOdometry::sparseScanRadius(
+  const mp2p_icp::metric_map_t & filtered, const mp2p_icp::metric_map_t & unfiltered) const
+{
+  const auto & opts = params_.sparse_scan_refilter;
+  if (!state_.estimated_observation_radius) {
+    return {};
+  }
+
+  const auto itChecked = filtered.layers.find(opts.check_layer_name);
+  if (itChecked == filtered.layers.end()) {
+    return {};
+  }
+  const auto checked = std::dynamic_pointer_cast<mrpt::maps::CPointsMap>(itChecked->second);
+  if (!checked || checked->size() >= opts.minimum_point_count) {
+    return {};
+  }
+
+  const auto itRaw = unfiltered.layers.find("raw");
+  if (itRaw == unfiltered.layers.end()) {
+    return {};
+  }
+  const auto raw = std::dynamic_pointer_cast<mrpt::maps::CPointsMap>(itRaw->second);
+  if (!raw || raw->empty()) {
+    return {};
+  }
+
+  // A quantile, not the max-norm: a few stray far returns must not set it.
+  double radius = observationRadiusQuantile(
+    *raw, opts.radius_quantile, params_.observation_radius_quantile_max_samples);
+  if (!std::isfinite(radius)) {
+    return {};
+  }
+  mrpt::keep_max(radius, params_.absolute_minimum_observation_radius);
+
+  // Only a smaller radius relaxes the filters:
+  if (radius >= *state_.estimated_observation_radius) {
+    return {};
+  }
+  return radius;
 }
 
 std::optional<LidarOdometry::DeskewOdometryTwist> LidarOdometry::deskewTwistFromOdometry(
