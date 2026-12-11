@@ -27,11 +27,18 @@
 
 // MP2P_ICP:
 #include <mp2p_icp/IcpPrepareCapable.h>
+#include <mp2p_icp/Results.h>
 #include <mp2p_icp/icp_pipeline_from_yaml.h>
+
+// MRPT:
+#include <mrpt/core/get_env.h>
 #include <mrpt/system/filesystem.h>
 
 // Std:
+#include <algorithm>
+#include <array>
 #include <sstream>
+#include <utility>
 
 namespace mola
 {
@@ -93,6 +100,25 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
       }
     }
 
+    // Environment variables that no shipped pipeline reads any more: a value
+    // left in the environment would otherwise have no effect and no feedback.
+    // A custom pipeline may still read them, hence a warning only.
+    {
+      const std::array<std::pair<const char *, const char *>, 2> retiredVars = {{
+        {"MOLA_CLOUD_DECIMATION_VOXEL_SIZE",
+         "use MOLA_CLOUD_DECIMATION_VOXEL_SIZE_MAP and MOLA_CLOUD_DECIMATION_VOXEL_SIZE_ICP"},
+        {"MOLA_LO_ROBUST_KERNEL_PARAM",
+         "use MOLA_LO_ROBUST_KERNEL_SCALE, which is the square root of the old value"},
+      }};
+      for (const auto & [name, hint] : retiredVars) {
+        if (!mrpt::get_env<std::string>(name, "").empty()) {
+          MRPT_LOG_WARN_STREAM(
+            "Environment variable "
+            << name << " is set, but no shipped pipeline reads it any more: " << hint << ".");
+        }
+      }
+    }
+
     // Load params:
     const auto cfg = c["params"];
     MRPT_LOG_DEBUG_STREAM("Loading these params:\n" << cfg);
@@ -142,6 +168,24 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
 
     ASSERT_(!state_.obs2map_merge.empty());
 
+    // Optional: a second insertion pipeline between keyframes, with its own
+    // distance policy:
+    state_.obs2map_merge_between_keyframes.clear();
+    if (
+      c.has("insert_observation_between_keyframes") &&
+      !c["insert_observation_between_keyframes"].isNullNode()) {
+      ASSERT_(c["insert_observation_between_keyframes"].isSequence());
+      ASSERTMSG_(
+        cfg.has("local_map_updates") && cfg["local_map_updates"].has("between_keyframes") &&
+          !cfg["local_map_updates"]["between_keyframes"].isNullNode(),
+        "`insert_observation_between_keyframes` needs "
+        "`params.local_map_updates.between_keyframes`");
+      state_.obs2map_merge_between_keyframes = mp2p_icp_filters::filter_pipeline_from_yaml(
+        c["insert_observation_between_keyframes"], this->getMinLoggingLevel());
+      mp2p_icp::AttachToParameterSource(
+        state_.obs2map_merge_between_keyframes, state_.parameter_source);
+    }
+
     // Deskew for visualization in fallback mode (see gicp.yaml comments)
     // If not specified, the "raw" cloud will be shown instead of the de-skewed one.
     if (c.has("observations_filter_deskew_for_visualization")) {
@@ -174,6 +218,9 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
 
     if (cfg.has("use_imu_bias_source")) {
       params_.use_imu_bias_source = cfg["use_imu_bias_source"].as<bool>();
+    }
+    if (cfg.has("remove_imu_acc_bias")) {
+      params_.remove_imu_acc_bias = cfg["remove_imu_acc_bias"].as<bool>();
     }
 
     if (cfg.has("deskew_odometry_sensor_label")) {
@@ -226,6 +273,9 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
     YAML_LOAD_OPT(params_, observation_radius_quantile_max_samples, uint32_t);
     ASSERT_GT_(params_.observation_radius_quantile, 0.0);
     ASSERT_LE_(params_.observation_radius_quantile, 1.0);
+    if (cfg.has("sparse_scan_refilter")) {
+      params_.sparse_scan_refilter.initialize(cfg["sparse_scan_refilter"]);
+    }
     YAML_LOAD_OPT(params_, start_active, bool);
 
     YAML_LOAD_OPT(params_, max_lidar_queue_before_drop, uint32_t);
@@ -246,7 +296,20 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
     YAML_LOAD_OPT(params_, publish_deskewed_scans, bool);
 
     if (cfg.has("adaptive_threshold")) {
-      params_.adaptive_threshold.initialize(cfg["adaptive_threshold"]);
+      auto & at = params_.adaptive_threshold;
+      at.initialize(cfg["adaptive_threshold"]);
+
+      // The controller saturates sigma into [min_motion, maximum_sigma] at
+      // its first update anyway: start inside the bounds too.
+      const double clampedInitialSigma =
+        std::clamp(at.initial_sigma, at.min_motion, at.maximum_sigma);
+      if (clampedInitialSigma != at.initial_sigma) {
+        MRPT_LOG_WARN_FMT(
+          "adaptive_threshold: initial_sigma (%.3f) is outside [min_motion, maximum_sigma] = "
+          "[%.3f, %.3f], using %.3f instead.",
+          at.initial_sigma, at.min_motion, at.maximum_sigma, clampedInitialSigma);
+        at.initial_sigma = clampedInitialSigma;
+      }
     }
 
     if (cfg.has("stall_recovery")) {
@@ -255,6 +318,17 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
 
     if (cfg.has("gyro_rotation_prior")) {
       params_.gyro_rotation_prior.initialize(cfg["gyro_rotation_prior"]);
+    }
+
+    if (cfg.has("prior_cov_from_innovation")) {
+      params_.prior_cov_from_innovation.initialize(cfg["prior_cov_from_innovation"]);
+#if !defined(MP2P_ICP_HAS_MEASUREMENT_INFORMATION)
+      if (params_.prior_cov_from_innovation.enabled) {
+        MRPT_LOG_WARN(
+          "prior_cov_from_innovation: this mp2p_icp does not report the pairing information; "
+          "the option has no effect.");
+      }
+#endif
     }
 
     if (cfg.has("adaptive_decimation")) {
@@ -333,36 +407,36 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
     }
 
     if (cfg.has("imu_gravity_correction")) {
-      params_.imu_gravity_correction.initialize(cfg["imu_gravity_correction"]);
+      const auto & igc = cfg["imu_gravity_correction"];
+
+      // The IMU verticality constraint of the registration was removed. Its
+      // keys are accepted, so that older pipeline files still load, but ignored:
+      if (igc.isMap()) {
+        std::string ignored;
+        for (const auto & [k, v] : igc.asMapRange()) {
+          if (const auto key = k.as<std::string>(); key != "map_gravity") {
+            ignored += (ignored.empty() ? "" : ", ") + key;
+          }
+        }
+        if (!ignored.empty()) {
+          MRPT_LOG_WARN_STREAM(
+            "imu_gravity_correction: ignoring the removed parameter(s) "
+            << ignored
+            << ": the registration has no IMU verticality constraint any more. "
+               "Remove them from the pipeline file.");
+        }
+      }
+
+      params_.imu_gravity_correction.initialize(igc);
 
       if (params_.imu_gravity_correction.map_gravity.enabled) {
         state_.map_gravity.estimator.parameters.load_from(
           params_.imu_gravity_correction.map_gravity.estimator_params);
-        if (params_.imu_gravity_correction.map_gravity.log_only) {
-          MRPT_LOG_INFO(
-            "imu_gravity_correction.map_gravity enabled in LOG-ONLY mode: the "
-            "estimate is computed and logged but does not reach the verticality "
-            "reference, so the trajectory matches that of a disabled run.");
-        } else {
-          MRPT_LOG_INFO(
-            "imu_gravity_correction.map_gravity enabled: the verticality "
-            "reference will be estimated online instead of frozen at the first "
-            "keyframe.");
-        }
+        const auto & mg = params_.imu_gravity_correction.map_gravity;
+        MRPT_LOG_INFO_FMT(
+          "imu_gravity_correction.map_gravity enabled (log_only=%s, relevel_map_frame=%s).",
+          mg.log_only ? "true" : "false", mg.relevel_map_frame ? "true" : "false");
       }
-    }
-
-    // The odometry attitude source feeds the rank-2 prior's reading only. The
-    // legacy pose-prior path derives its tilt straight from the accelerometer,
-    // so leaving this silently ignored there would look like the setting had
-    // no effect.
-    if (
-      params_.imu_gravity_correction.odometry_attitude.enabled &&
-      !params_.imu_gravity_correction.use_rank2_prior) {
-      MRPT_LOG_WARN(
-        "imu_gravity_correction.odometry_attitude is enabled but "
-        "use_rank2_prior is false: the legacy pose-prior path reads the "
-        "accelerometer directly, so the odometry attitude will be ignored.");
     }
 
     if (c.has("initial_localization")) {
@@ -618,8 +692,9 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
     }
     if (!imu_bias_sources_.empty()) {
       MRPT_LOG_DEBUG_STREAM(
-        "Detected " << imu_bias_sources_.size()
-                    << " IMU bias source(s): gyro biases will be removed from IMU readings.");
+        "Detected " << imu_bias_sources_.size() << " IMU bias source(s): gyroscope"
+                    << (params_.remove_imu_acc_bias ? " and accelerometer" : "")
+                    << " biases will be removed from IMU readings.");
     }
   }
 #endif
