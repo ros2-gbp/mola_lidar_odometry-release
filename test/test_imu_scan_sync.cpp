@@ -148,6 +148,29 @@ TEST(ScanImuWaitList, ReleasesOnlyFullyCoveredScans)
   EXPECT_EQ(list.size(), 0U);
 }
 
+// A coverage end computed from double stamps may land a few ulps past the IMU
+// reading stamped at the next scan's start. That reading must still release
+// the scan: otherwise it waits for one more IMU sample, i.e. until after the
+// next scan has arrived.
+TEST(ScanImuWaitList, CoverageEndRoundingDoesNotDelayTheRelease)
+{
+  const double t0 = 256.0;
+  const double t1 = 256.1;
+  const double t2 = 256.2;
+  const double coverageEnd = t1 + (t1 - t0);  // the scan period, as estimated
+  ASSERT_GT(coverageEnd, t2);                 // the rounding this test is about
+
+  mola::ScanImuWaitList list;
+  list.add(t1, {makeScan(t1), coverageEnd});
+
+  // The IMU sample before the next scan does not cover it:
+  EXPECT_TRUE(list.take_ready(t2 - 0.005).empty());
+
+  const auto ready = list.take_ready(t2);
+  ASSERT_EQ(ready.size(), 1U);
+  EXPECT_EQ(ready[0].imu_coverage_end_time, coverageEnd);
+}
+
 // A scan whose coverage end is beyond the newest IMU data blocks only itself;
 // the ones before it are still released (they are older, hence covered first).
 TEST(ScanImuWaitList, TrimDropsTheOldest)
@@ -187,6 +210,32 @@ TEST(ScanImuWaitList, InfiniteCoverageReleasesEverything)
   const auto flushed = list.take_ready(std::numeric_limits<double>::infinity());
   EXPECT_EQ(flushed.size(), 4U);
   EXPECT_EQ(list.size(), 0U);
+}
+
+// What flushPendingLidarScans() relies on to release the scans one at a time:
+// a count limit takes exactly the oldest ones, even when the coverage ends are
+// not in the order of the scans (several LiDARs) or are equal.
+TEST(ScanImuWaitList, CountLimitReleasesTheOldestScansOnly)
+{
+  mola::ScanImuWaitList list;
+  list.add(1.0, {makeScan(1.0), 1.3});
+  list.add(1.1, {makeScan(1.1), 1.2});
+  list.add(1.2, {makeScan(1.2), 1.3});
+
+  const double inf = std::numeric_limits<double>::infinity();
+  const double expectedEnds[] = {1.3, 1.2, 1.3};
+  for (const double expectedEnd : expectedEnds) {
+    const auto released = list.take_ready(inf, 1);
+    ASSERT_EQ(released.size(), 1U);
+    EXPECT_NEAR(released[0].imu_coverage_end_time, expectedEnd, 1e-9);
+  }
+  EXPECT_EQ(list.size(), 0U);
+  EXPECT_TRUE(list.take_ready(inf, 1).empty());
+
+  // The limit does not release a scan that is not covered yet:
+  list.add(2.0, {makeScan(2.0), 2.1});
+  EXPECT_TRUE(list.take_ready(2.0, 1).empty());
+  EXPECT_EQ(list.size(), 1U);
 }
 
 // Once a scan has consumed up to some instant, a reading for an earlier one is
