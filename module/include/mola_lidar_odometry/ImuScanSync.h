@@ -120,13 +120,22 @@ public:
 
   void add(double scanTimestamp, const Entry & e) { list_.emplace(scanTimestamp, e); }
 
+  /** Tolerance [s] when comparing the newest IMU time with a coverage end.
+   *  The coverage end (scan stamp plus estimated period, as doubles) may land a
+   *  few ulps past the IMU reading meant to close it, e.g. the one stamped at
+   *  the next scan's start. Above the rounding of sensor times as doubles
+   *  (sub-microsecond even for UNIX epoch stamps), below any IMU period. */
+  static constexpr double COVERAGE_STAMP_TOLERANCE = 1e-5;
+
   /** Removes and returns, in timestamp order, every scan whose IMU window is
-   *  already covered by data received up to `latestImuTime`. */
-  std::vector<Entry> take_ready(double latestImuTime)
+   *  already covered by data received up to `latestImuTime`, within
+   *  COVERAGE_STAMP_TOLERANCE, but no more than `maxCount` of them. */
+  std::vector<Entry> take_ready(
+    double latestImuTime, std::size_t maxCount = std::numeric_limits<std::size_t>::max())
   {
     std::vector<Entry> ret;
-    for (auto it = list_.begin(); it != list_.end();) {
-      if (latestImuTime < it->second.imu_coverage_end_time) {
+    for (auto it = list_.begin(); it != list_.end() && ret.size() < maxCount;) {
+      if (latestImuTime + COVERAGE_STAMP_TOLERANCE < it->second.imu_coverage_end_time) {
         // Scans must reach the worker in timestamp order, so a later scan
         // waits for this one even if its own span is already covered (with
         // several LiDARs, each has its own coverage end).
