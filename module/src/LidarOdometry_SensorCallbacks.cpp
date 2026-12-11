@@ -35,6 +35,7 @@
 #include <mrpt/poses/Lie/SO.h>
 
 // Std:
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <mutex>
@@ -148,16 +149,6 @@ void LidarOdometry::onNewObservation(const CObservation::ConstPtr & o)
     onAttitudeIMU(o);
   }
 
-  // Is it the odometry source whose absolute attitude provides the verticality
-  // reading? Handled inline for the same reason as the IMU above: it only
-  // stores the newest value, so doing it on the caller's thread keeps what a
-  // scan sees a function of the input sequence rather than of scheduling.
-  if (
-    params_.imu_gravity_correction.odometry_attitude.enabled &&
-    o->sensorLabel == params_.imu_gravity_correction.odometry_attitude.sensor_label) {
-    onOdometryAttitude(o);
-  }
-
   // Is it the odometry source for de-skew velocities? Inline, for the same
   // reason as the IMU above.
   if (
@@ -257,58 +248,6 @@ void LidarOdometry::onGlobalSearchOdometry(const CObservation::ConstPtr & o)
 std::optional<mrpt::poses::CPose3D> LidarOdometry::globalSearchOdometryAt(double t) const
 {
   return pose_history_at(state_.global_search_odometry_poses, t, GLOBAL_SEARCH_ODOMETRY_MAX_GAP);
-}
-
-void LidarOdometry::onOdometryAttitude(const CObservation::ConstPtr & o)
-{
-  MRPT_TRY_START
-
-  const auto obs = std::dynamic_pointer_cast<const mrpt::obs::CObservationRobotPose>(o);
-  if (!obs) {
-    MRPT_LOG_THROTTLE_WARN_FMT(
-      5.0,
-      "Observation '%s' is configured as the odometry attitude source but is not a "
-      "CObservationRobotPose, so it carries no 3D attitude. Ignoring it.",
-      o->sensorLabel.c_str());
-    return;
-  }
-
-  // Move the reading from the sensor to the vehicle frame, as the state
-  // estimator does for the same observation.
-  auto pose = obs->pose.mean;
-  if (obs->sensorPose != mrpt::poses::CPose3D()) {
-    pose = pose + (-obs->sensorPose);
-  }
-
-  // Only the vertical is taken. Writing R = R_odom_vehicle, the source frame's
-  // "up" in vehicle coordinates is R^T * [0,0,1], i.e. R's third row. The
-  // source frame and the map frame differ by an unknown yaw and translation,
-  // and a rotation about the vertical leaves the vertical fixed, so this one
-  // direction transfers between them exactly while the position and the
-  // heading do not.
-  const auto R = pose.getRotationMatrix();
-  const auto up = mrpt::math::TVector3D(R(2, 0), R(2, 1), R(2, 2));
-
-  const double n = up.norm();
-  if (n < 1e-6) {
-    return;
-  }
-
-  const double stamp = mrpt::Clock::toDouble(obs->timestamp);
-
-  auto lckImu = mrpt::lockHelper(imu_state_mtx_);
-
-  // Readings can arrive out of order. Letting an older one land would move the
-  // vertical backwards and, with no age limit configured, keep it there.
-  if (state_.odom_attitude.valid && stamp < state_.odom_attitude.timestamp) {
-    return;
-  }
-
-  state_.odom_attitude.up_body = up * (1.0 / n);
-  state_.odom_attitude.timestamp = stamp;
-  state_.odom_attitude.valid = true;
-
-  MRPT_TRY_END
 }
 
 int LidarOdometry::pendingLidarScanCount() const
@@ -416,7 +355,8 @@ void LidarOdometry::releaseReadyLidarScansToWorker()
   releaseLidarScansToWorker(releaseUpTo);
 }
 
-std::future<void> LidarOdometry::releaseLidarScansToWorker(const double upToImuTime)
+std::future<void> LidarOdometry::releaseLidarScansToWorker(
+  const double upToImuTime, const std::size_t maxScans)
 {
   // In lossless mode the lock is taken BEFORE the scans leave the wait list and
   // held until the last of them is enqueued: taking it any later would let a
@@ -432,7 +372,7 @@ std::future<void> LidarOdometry::releaseLidarScansToWorker(const double upToImuT
   // IMU data, in chronological order, then submit outside the wait-list lock:
   const std::vector<ScanImuWaitList::Entry> readyScans = [&]() {
     auto lck = mrpt::lockHelper(worker_lidar_wait_for_imu_list_mtx_);
-    return worker_lidar_wait_for_imu_list_.take_ready(upToImuTime);
+    return worker_lidar_wait_for_imu_list_.take_ready(upToImuTime, maxScans);
   }();
 
   if (readyScans.empty()) {
@@ -772,10 +712,11 @@ void LidarOdometry::consumePendingImu(const double upToTime)
       state_.imu_initializer->add(imuPtr);
     }
 
-    // Below, the gyroscope bias is removed if a bias source knows it:
+    // Below, the IMU biases are removed if a bias source knows them:
     mrpt::math::TVector3D accBias;
     const auto correctedPtr = imuBiasCorrected(imuPtr, &accBias);
     const auto & imu = *correctedPtr;
+    const auto & raw = *imuPtr;
 
     // 2) Precise scan de-skewing is done via Generator, which in turns passes the IMU data to the
     //    LocalVelocityBuffer inside the ParameterSource.
@@ -783,21 +724,26 @@ void LidarOdometry::consumePendingImu(const double upToTime)
     //    out in updatePipelineDynamicVariables()
     mp2p_icp_filters::apply_generators(state_.obs_generators, imu, dummy_map);
 
-    // 3) Specific forces, to check the plausibility of predictions:
+    // 3) Specific forces, to check the plausibility of predictions. Raw
+    //    readings, with the bias kept apart, as the initial leveling check
+    //    expects the same readings as the initial calibration:
     if (
-      imu.has(mrpt::obs::IMU_X_ACC) && imu.has(mrpt::obs::IMU_Y_ACC) &&
-      imu.has(mrpt::obs::IMU_Z_ACC)) {
-      const double t = mrpt::Clock::toDouble(imu.timestamp);
+      raw.has(mrpt::obs::IMU_X_ACC) && raw.has(mrpt::obs::IMU_Y_ACC) &&
+      raw.has(mrpt::obs::IMU_Z_ACC)) {
+      const double t = mrpt::Clock::toDouble(raw.timestamp);
       auto & buf = state_.recent_specific_force;
       if (buf.empty() || t > buf.back().stamp) {
         const mrpt::math::TVector3D f(
-          imu.get(mrpt::obs::IMU_X_ACC), imu.get(mrpt::obs::IMU_Y_ACC),
-          imu.get(mrpt::obs::IMU_Z_ACC));
+          raw.get(mrpt::obs::IMU_X_ACC), raw.get(mrpt::obs::IMU_Y_ACC),
+          raw.get(mrpt::obs::IMU_Z_ACC));
         MethodState::SpecificForce sf;
         sf.stamp = t;
-        sf.f = imu.sensorPose.rotateVector(f);
-        sf.acc_bias = imu.sensorPose.rotateVector(accBias);
+        sf.f = raw.sensorPose.rotateVector(f);
+        sf.acc_bias = raw.sensorPose.rotateVector(accBias);
         buf.push_back(sf);
+        if (state_.initial_level_check) {
+          state_.initial_level_check->add_specific_force(t, sf.f);
+        }
         constexpr double MAX_AGE = 2.0;  // [s]
         while (buf.front().stamp < t - MAX_AGE) {
           buf.pop_front();
@@ -819,17 +765,14 @@ void LidarOdometry::consumePendingImu(const double upToTime)
         {imu.get(mrpt::obs::IMU_WX), imu.get(mrpt::obs::IMU_WY), imu.get(mrpt::obs::IMU_WZ)});
     }
 
-    // 5) Gravity estimation for ICP verticality correction:
-    if (params_.imu_gravity_correction.enabled) {
-      state_.gravity_estimator.add(imu, params_.imu_gravity_correction.averaging_samples);
+    // 5) Gravity direction for the GUI:
+    state_.gravity_estimator.add(imu, MethodState::GravityEstimator::AVERAGING_SAMPLES);
 
-      // 5b) Preintegrate for the map-frame gravity estimator. Unlike the
-      //     accelerometer average above, this consumes EVERY sample and does not
-      //     require the platform to be quasi-static.
-      if (params_.imu_gravity_correction.map_gravity.enabled) {
-        // Raw readings: it estimates the gyroscope bias itself.
-        accumulateImuForMapGravity(*imuPtr);
-      }
+    // 6) Preintegrate for the map-frame gravity estimator, which consumes EVERY
+    //    sample and does not require the platform to be quasi-static:
+    if (params_.imu_gravity_correction.map_gravity.enabled) {
+      // Raw readings: it estimates the gyroscope bias itself.
+      accumulateImuForMapGravity(*imuPtr);
     }
   }
 }
@@ -888,15 +831,27 @@ mrpt::obs::CObservationIMU::ConstPtr LidarOdometry::imuBiasCorrected(
   if (imu_bias_sources_.empty()) {
     return imu;
   }
-  auto [out, bias] = remove_imu_gyro_bias(imu, imu_bias_sources_);
-  if (bias && accBias) {
+  auto [out, bias] = remove_imu_bias(imu, imu_bias_sources_, params_.remove_imu_acc_bias);
+  if (!bias) {
+    return out;
+  }
+  if (accBias) {
     *accBias = bias->acc;
   }
-  if (bias && !imu_bias_first_use_logged_) {
+  auto & tot = imu_bias_totals_;
+  tot.readings++;
+  tot.sum_gyro_norm += bias->gyro.norm();
+  tot.max_gyro_norm = std::max(tot.max_gyro_norm, bias->gyro.norm());
+  tot.sum_acc_norm += bias->acc.norm();
+  tot.max_acc_norm = std::max(tot.max_acc_norm, bias->acc.norm());
+  tot.last_acc = bias->acc;
+  if (!imu_bias_first_use_logged_) {
     imu_bias_first_use_logged_ = true;
     MRPT_LOG_INFO_STREAM(
-      "Removing the gyroscope bias of '" << imu->sensorLabel << "': " << bias->gyro.asString()
-                                         << " rad/s");
+      "Removing the IMU biases of '"
+      << imu->sensorLabel << "': gyroscope " << bias->gyro.asString() << " rad/s, accelerometer "
+      << bias->acc.asString()
+      << (params_.remove_imu_acc_bias ? "" : " (not removed: remove_imu_acc_bias=false)"));
   }
   return out;
 #else
@@ -1234,71 +1189,6 @@ LidarOdometry::MethodState::GravityEstimator::estimatedPitchRoll(
   const double roll = std::atan2(ny, nz);
 
   return std::make_pair(pitch, roll);
-}
-
-std::optional<double> LidarOdometry::MethodState::GravityEstimator::directionDispersionSigma(
-  double max_age_seconds) const
-{
-  const auto n = acc_buffer.size();
-  if (n < 2) {
-    return std::nullopt;
-  }
-
-  const double newest_stamp = acc_buffer.peek(n - 1).timestamp;
-  const bool use_age_filter = max_age_seconds > 0;
-
-  const auto isUsable = [&](std::size_t i, double & nrm) {
-    const auto & e = acc_buffer.peek(i);
-    if (use_age_filter && (newest_stamp - e.timestamp) > max_age_seconds) {
-      return false;
-    }
-    nrm = std::sqrt(e.acc[0] * e.acc[0] + e.acc[1] * e.acc[1] + e.acc[2] * e.acc[2]);
-    return nrm >= 1e-6;
-  };
-
-  // Mean direction. The sensor frame suffices: a fixed rotation to the vehicle
-  // frame does not change the angles between directions.
-  double mx = 0;
-  double my = 0;
-  double mz = 0;
-  std::size_t count = 0;
-  for (std::size_t i = 0; i < n; i++) {
-    double nrm = 0;
-    if (!isUsable(i, nrm)) {
-      continue;
-    }
-    const auto & e = acc_buffer.peek(i);
-    mx += e.acc[0] / nrm;
-    my += e.acc[1] / nrm;
-    mz += e.acc[2] / nrm;
-    ++count;
-  }
-  if (count < 2) {
-    return std::nullopt;
-  }
-
-  const double mn = std::sqrt(mx * mx + my * my + mz * mz);
-  if (mn < 1e-6) {
-    return std::nullopt;
-  }
-  mx /= mn;
-  my /= mn;
-  mz /= mn;
-
-  // RMS angle of each sample's direction about the mean direction:
-  double sumSqAng = 0;
-  for (std::size_t i = 0; i < n; i++) {
-    double nrm = 0;
-    if (!isUsable(i, nrm)) {
-      continue;
-    }
-    const auto & e = acc_buffer.peek(i);
-    const double dot = (e.acc[0] * mx + e.acc[1] * my + e.acc[2] * mz) / nrm;
-    const double ang = std::acos(std::min(1.0, std::max(-1.0, dot)));
-    sumSqAng += ang * ang;
-  }
-
-  return std::sqrt(sumSqAng / static_cast<double>(count));
 }
 
 }  // namespace mola

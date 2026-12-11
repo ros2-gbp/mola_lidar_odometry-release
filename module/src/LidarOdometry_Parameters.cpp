@@ -117,6 +117,18 @@ void LidarOdometry::Parameters::AdaptiveThreshold::initialize(const Yaml & cfg)
       "adaptive_threshold: min_motion (%f) must not exceed maximum_sigma (%f)", min_motion,
       maximum_sigma));
   ASSERTMSG_(
+    alpha >= 0.0 && alpha < 1.0,
+    mrpt::format("adaptive_threshold: alpha (%f) must be in [0,1)", alpha));
+  ASSERTMSG_(kp > 0.0, mrpt::format("adaptive_threshold: kp (%f) must be > 0", kp));
+  ASSERTMSG_(
+    max_sigma_step >= 0.0,
+    mrpt::format("adaptive_threshold: max_sigma_step (%f) must be >= 0", max_sigma_step));
+  ASSERTMSG_(
+    icp_quality_controller_setpoint >= 0.0 && icp_quality_controller_setpoint <= 1.0,
+    mrpt::format(
+      "adaptive_threshold: icp_quality_controller_setpoint (%f) must be in [0,1]",
+      icp_quality_controller_setpoint));
+  ASSERTMSG_(
     recover_after_n_bad >= 1,
     mrpt::format("adaptive_threshold: recover_after_n_bad (%d) must be >= 1", recover_after_n_bad));
   ASSERTMSG_(
@@ -129,10 +141,42 @@ void LidarOdometry::Parameters::StallRecovery::initialize(const Yaml & cfg)
 {
   YAML_LOAD_OPT(enabled, bool);
   YAML_LOAD_OPT(after_n_scans, uint32_t);
+  YAML_LOAD_OPT(restart_at_last_pose, bool);
 
   ASSERTMSG_(
     after_n_scans >= 1,
     mrpt::format("stall_recovery: after_n_scans (%u) must be >= 1", after_n_scans));
+}
+
+void LidarOdometry::Parameters::SparseScanRefilter::initialize(const Yaml & cfg)
+{
+  YAML_LOAD_OPT(enabled, bool);
+  YAML_LOAD_OPT(check_layer_name, std::string);
+  YAML_LOAD_OPT(minimum_point_count, uint32_t);
+  YAML_LOAD_OPT(radius_quantile, double);
+
+  ASSERTMSG_(
+    radius_quantile > 0.0 && radius_quantile <= 1.0,
+    mrpt::format(
+      "sparse_scan_refilter: radius_quantile (%.3f) must be in (0, 1]", radius_quantile));
+}
+
+void LidarOdometry::Parameters::PriorCovFromInnovation::initialize(const Yaml & cfg)
+{
+  YAML_LOAD_OPT(enabled, bool);
+  YAML_LOAD_OPT(keep_anchor, bool);
+  YAML_LOAD_OPT(time_constant, double);
+  YAML_LOAD_OPT(min_samples, uint32_t);
+  YAML_LOAD_OPT(sigma_floor_lin, double);
+  YAML_LOAD_OPT(sigma_floor_ang, double);
+
+  ASSERTMSG_(
+    time_constant > 0,
+    mrpt::format("prior_cov_from_innovation: time_constant (%f) must be > 0", time_constant));
+  ASSERTMSG_(min_samples > 0, "prior_cov_from_innovation: min_samples must be > 0");
+  ASSERTMSG_(
+    sigma_floor_lin >= 0 && sigma_floor_ang >= 0,
+    "prior_cov_from_innovation: sigma floors must be >= 0");
 }
 
 void LidarOdometry::Parameters::GyroRotationPrior::initialize(const Yaml & cfg)
@@ -401,6 +445,13 @@ void LidarOdometry::Parameters::MapUpdateOptions::initialize(const Yaml & cfg, P
   YAML_LOAD_OPT(save_final_local_map, std::string);
 
   YAML_LOAD_OPT(load_map_after_gui_init, bool);
+
+  between_keyframes.reset();
+  if (cfg.has("between_keyframes") && !cfg["between_keyframes"].isNullNode()) {
+    parent.load_keyframe_policy(
+      between_keyframes.emplace(), cfg["between_keyframes"], "local_map_updates.between_keyframes",
+      true /*distances_required*/);
+  }
 }
 
 void LidarOdometry::Parameters::TrajectoryOutputOptions::initialize(const Yaml & cfg)
@@ -425,6 +476,8 @@ void LidarOdometry::Parameters::InitialLocalizationOptions::initialize(const Yam
   YAML_LOAD_OPT(imu_initial_calibration_min_samples, uint32_t);
   YAML_LOAD_OPT(imu_initial_calibration_max_dispersion_deg, double);
   YAML_LOAD_OPT(imu_initial_calibration_dispersion_timeout, double);
+  YAML_LOAD_OPT(imu_initial_calibration_check_seconds, double);
+  YAML_LOAD_OPT(imu_initial_calibration_check_min_tilt_deg, double);
   YAML_LOAD_OPT(imu_initial_calibration_sample_count, uint32_t);
   YAML_LOAD_OPT(imu_initial_calibration_max_age, double);
 
@@ -503,55 +556,8 @@ void LidarOdometry::Parameters::ObservationValidityChecks::initialize(const Yaml
 
 void LidarOdometry::Parameters::IMUGravityCorrection::initialize(const Yaml & cfg)
 {
-  YAML_LOAD_OPT(enabled, bool);
-  YAML_LOAD_OPT(use_rank2_prior, bool);
-  YAML_LOAD_OPT(adaptive_sigma, bool);
-  YAML_LOAD_OPT(sigma_deg, double);
-  YAML_LOAD_OPT(averaging_samples, uint32_t);
-  YAML_LOAD_OPT(max_age_seconds, double);
-  YAML_LOAD_OPT(map_origin_max_dispersion_deg, double);
-  YAML_LOAD_OPT(map_origin_capture_timeout, double);
-
-  if (enabled) {
-    ASSERTMSG_(
-      averaging_samples >= 1 && averaging_samples < IMU_BUFFER_SIZE,
-      mrpt::format(
-        "imu_gravity_correction.averaging_samples=%u is out of valid range [1, %zu]",
-        static_cast<unsigned>(averaging_samples), IMU_BUFFER_SIZE));
-
-    ASSERTMSG_(
-      sigma_deg > 0, mrpt::format("imu_gravity_correction.sigma_deg=%.4f must be > 0", sigma_deg));
-  }
-
-  if (cfg.has("odometry_attitude")) {
-    odometry_attitude.initialize(cfg["odometry_attitude"]);
-  }
-
   if (cfg.has("map_gravity")) {
     map_gravity.initialize(cfg["map_gravity"]);
-  }
-}
-
-void LidarOdometry::Parameters::IMUGravityCorrection::OdometryAttitude::initialize(const Yaml & cfg)
-{
-  YAML_LOAD_OPT(enabled, bool);
-  YAML_LOAD_OPT(sensor_label, std::string);
-  YAML_LOAD_OPT(sigma_deg, double);
-  YAML_LOAD_OPT(max_age_seconds, double);
-
-  if (enabled) {
-    ASSERTMSG_(
-      !sensor_label.empty(),
-      "imu_gravity_correction.odometry_attitude.sensor_label cannot be empty when enabled");
-    ASSERTMSG_(
-      sigma_deg > 0,
-      mrpt::format(
-        "imu_gravity_correction.odometry_attitude.sigma_deg=%.4f must be > 0", sigma_deg));
-    ASSERTMSG_(
-      max_age_seconds >= 0,
-      mrpt::format(
-        "imu_gravity_correction.odometry_attitude.max_age_seconds=%.4f must be >= 0",
-        max_age_seconds));
   }
 }
 
