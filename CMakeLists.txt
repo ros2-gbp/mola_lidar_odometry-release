@@ -66,11 +66,13 @@ set(LIB_SRCS
   module/src/AdaptiveDecimation.cpp
   module/src/GravityLeveler.cpp
   module/src/IcpPrior.cpp
+  module/src/InitialLevelCheck.cpp
   module/src/KeyframeAttachments.cpp
   module/src/KeyframeDecider.cpp
   module/src/LidarOdometry_Main.cpp
   module/src/MapFrameRelevel.cpp
   module/src/PointTimeOutlierFilter.cpp
+  module/src/PriorInnovation.cpp
   module/src/SimplemapLeveling.cpp
   module/src/WallUpReader.cpp
   module/src/LidarOdometry_Relocalization.cpp
@@ -93,10 +95,12 @@ set(LIB_PUBLIC_HDRS
   module/include/mola_lidar_odometry/AdaptiveDecimation.h
   module/include/mola_lidar_odometry/GravityLeveler.h
   module/include/mola_lidar_odometry/IcpPrior.h
+  module/include/mola_lidar_odometry/InitialLevelCheck.h
   module/include/mola_lidar_odometry/KeyframeAttachments.h
   module/include/mola_lidar_odometry/LidarOdometry.h
   module/include/mola_lidar_odometry/MapFrameRelevel.h
   module/include/mola_lidar_odometry/PointTimeOutlierFilter.h
+  module/include/mola_lidar_odometry/PriorInnovation.h
   module/include/mola_lidar_odometry/PoseHistory.h
   module/include/mola_lidar_odometry/SimplemapLeveling.h
   module/include/mola_lidar_odometry/WallUpReader.h
@@ -313,9 +317,11 @@ set(MOLA_LO_DATASET_WRAPPERS
     hilti2022
     kitti
     kitti360
+    mcd
     mulran
     newer-college
     ntu-viral
+    odyssey
     oxford-spires
     paris-luco
     rawlog

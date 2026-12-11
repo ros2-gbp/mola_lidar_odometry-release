@@ -19,12 +19,18 @@
 
 #include <gtest/gtest.h>
 #include <mola_yaml/yaml_helpers.h>
+#include <mrpt/containers/yaml.h>
 #include <mrpt/core/get_env.h>
+#include <mrpt/expr/CRuntimeCompiledExpression.h>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <map>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -67,6 +73,43 @@ void unsetEnv(const std::string & name)
 #else
   ::unsetenv(name.c_str());                  // NOLINT(concurrency-mt-unsafe)
 #endif
+}
+
+// The half side of a local map layer's eviction cube (the creation or insertion
+// option `key` of a local map generator of `pipeline`), as resolved with the current
+// environment, for an observation radius:
+double mapWindow(const std::string & pipeline, const std::string & key, double observationRadius)
+{
+  const auto cfg = mola::load_yaml_file((pipelinesDir() / pipeline).string());
+  std::string f;
+  for (const auto & node : cfg["localmap_generator"].asSequence()) {
+    const auto g = mrpt::containers::yaml(node);
+    if (!g.has("params") || !g["params"].has("metric_map_definition")) {
+      continue;
+    }
+    const auto & def = g["params"]["metric_map_definition"];
+    for (const char * section : {"creationOpts", "insertOpts"}) {
+      if (def.has(section) && def[section].isMap() && def[section].has(key)) {
+        f = def[section][key].as<std::string>();
+      }
+    }
+  }
+  EXPECT_GE(f.size(), 4U) << key << " not found in " << pipeline;
+  if (f.size() < 4) {
+    return -1;
+  }
+  EXPECT_EQ(f.substr(0, 3), "$f{");
+  EXPECT_EQ(f.back(), '}');
+  // The expression binds the variables by reference: they must outlive it.
+  const std::map<std::string, double> vars = {{"ESTIMATED_OBSERVATION_RADIUS", observationRadius}};
+  mrpt::expr::CRuntimeCompiledExpression expr;
+  expr.compile(f.substr(3, f.size() - 4), vars);
+  return expr.eval();
+}
+
+double incrementalMapWindow(double observationRadius)
+{
+  return mapWindow("lidar3d-gicp.yaml", "remove_points_farther_than", observationRadius);
 }
 }  // namespace
 
@@ -117,4 +160,220 @@ TEST(Pipelines, BlockIsReplaceableFromEnvironment)
     at["initial_sigma"].as<double>(),
     stock["params"]["adaptive_threshold"]["initial_sigma"].as<double>());
   EXPECT_NE(stock["params"]["adaptive_threshold"]["kp"].as<double>(), 123.0);
+}
+
+TEST(Pipelines, IncrementalMapWindowRule)
+{
+  unsetEnv("MOLA_INCREMENTAL_MAP_MAX_SIZE");
+  unsetEnv("MOLA_INCREMENTAL_MAP_MIN_SIZE");
+
+  // Default: max(200, R)
+  EXPECT_DOUBLE_EQ(incrementalMapWindow(67.0), 200.0);
+  EXPECT_DOUBLE_EQ(incrementalMapWindow(250.0), 250.0);
+
+  // A floor of 100 m gives the rule before the floor variable existed:
+  setEnv("MOLA_INCREMENTAL_MAP_MIN_SIZE", "100");
+  EXPECT_DOUBLE_EQ(incrementalMapWindow(67.0), 100.0);
+  EXPECT_DOUBLE_EQ(incrementalMapWindow(250.0), 250.0);
+  unsetEnv("MOLA_INCREMENTAL_MAP_MIN_SIZE");
+
+  // The full override keeps its meaning, 0 and negative values included (no eviction):
+  setEnv("MOLA_INCREMENTAL_MAP_MAX_SIZE", "30");
+  EXPECT_DOUBLE_EQ(incrementalMapWindow(67.0), 30.0);
+  EXPECT_DOUBLE_EQ(incrementalMapWindow(250.0), 30.0);
+  setEnv("MOLA_INCREMENTAL_MAP_MAX_SIZE", "0");
+  EXPECT_DOUBLE_EQ(incrementalMapWindow(67.0), 0.0);
+  setEnv("MOLA_INCREMENTAL_MAP_MAX_SIZE", "-1");
+  EXPECT_DOUBLE_EQ(incrementalMapWindow(67.0), -1.0);
+  unsetEnv("MOLA_INCREMENTAL_MAP_MAX_SIZE");
+}
+
+namespace
+{
+/** Sets (or, with nullptr, unsets) environment variables for a scope, and
+ *  restores their previous values on exit. */
+class ScopedEnv
+{
+public:
+  ScopedEnv(std::initializer_list<std::pair<const char *, const char *>> vars)
+  {
+    for (const auto & [name, value] : vars) {
+      const char * prev = std::getenv(name);  // NOLINT(concurrency-mt-unsafe)
+      saved_.emplace_back(name, prev ? std::optional<std::string>(prev) : std::nullopt);
+      if (value) {
+        setEnv(name, value);
+      } else {
+        unsetEnv(name);
+      }
+    }
+  }
+  ~ScopedEnv()
+  {
+    for (const auto & [name, prev] : saved_) {
+      if (prev) {
+        setEnv(name, *prev);
+      } else {
+        unsetEnv(name);
+      }
+    }
+  }
+  ScopedEnv(const ScopedEnv &) = delete;
+  ScopedEnv & operator=(const ScopedEnv &) = delete;
+
+private:
+  std::vector<std::pair<std::string, std::optional<std::string>>> saved_;
+};
+}  // namespace
+
+TEST(Pipelines, DualCellsBlocksFromEnvironment)
+{
+  const auto file = (pipelinesDir() / "lidar3d-gicp-dual-cells.yaml").string();
+
+  const ScopedEnv defaults(
+    {{"MOLA_CELLS_FEED", nullptr},
+     {"MOLA_CELLS_SCAN_SIDE", nullptr},
+     {"MOLA_CELLS_MIN_XYZ_BETWEEN_UPDATES", nullptr}});
+
+  // Defaults: keyframes only, plain scan points.
+  {
+    const auto cfg = mola::load_yaml_file(file);
+    EXPECT_FALSE(cfg.has("insert_observation_between_keyframes"));
+    EXPECT_FALSE(cfg["params"]["local_map_updates"].has("between_keyframes"));
+    const auto & m = cfg["icp_settings_with_vel"]["matchers"].asSequence();
+    ASSERT_EQ(m.size(), 2U);
+    const auto cells = mrpt::containers::yaml(m.at(1));
+    EXPECT_EQ(cells["params"]["scan_side"].as<std::string>(), "points");
+    EXPECT_EQ(cfg["insert_observation_into_local_map"].asSequence().size(), 2U);
+  }
+
+  // Keypoints: the cell matcher gets a scan layer of its own, built at the end
+  // of the first pass, while GICP keeps decimated_for_icp.
+  {
+    const auto kp = [&file]() {
+      const ScopedEnv variant({{"MOLA_CELLS_SCAN_SIDE", "keypoints"}});
+      return mola::load_yaml_file(file);
+    }();
+    const auto & m = kp["icp_settings_with_vel"]["matchers"].asSequence();
+    ASSERT_EQ(m.size(), 2U);
+    const auto cells = mrpt::containers::yaml(m.at(1));
+    EXPECT_EQ(cells["params"]["scan_side"].as<std::string>(), "points");
+    const auto & lm = cells["params"]["layerMatches"].asSequence();
+    ASSERT_EQ(lm.size(), 1U);
+    EXPECT_EQ(mrpt::containers::yaml(lm.at(0))["local"].as<std::string>(), "decimated_for_cells");
+    const auto & pass1 = kp["observations_filter_1st_pass"].asSequence();
+    ASSERT_GE(pass1.size(), 2U);
+    EXPECT_EQ(
+      mrpt::containers::yaml(pass1.back())["params"]["output_pointcloud_layer"].as<std::string>(),
+      "decimated_for_cells");
+  }
+
+  const auto cfg = [&file]() {
+    const ScopedEnv variant(
+      {{"MOLA_CELLS_FEED", "between"}, {"MOLA_CELLS_SCAN_SIDE", "point_covs"}});
+    return mola::load_yaml_file(file);
+  }();
+
+  // The cell layer is fed at keyframes and between them:
+  EXPECT_EQ(cfg["insert_observation_into_local_map"].asSequence().size(), 2U);
+  ASSERT_TRUE(cfg.has("insert_observation_between_keyframes"));
+  EXPECT_EQ(cfg["insert_observation_between_keyframes"].asSequence().size(), 1U);
+  const auto & bk = cfg["params"]["local_map_updates"]["between_keyframes"];
+  EXPECT_DOUBLE_EQ(bk["min_translation_between_keyframes"].as<double>(), 0.2);
+  // The keyframe policy of the point map is untouched:
+  EXPECT_TRUE(cfg["params"]["local_map_updates"].has("min_translation_between_keyframes"));
+
+  const auto & m = cfg["icp_settings_with_vel"]["matchers"].asSequence();
+  ASSERT_EQ(m.size(), 2U);
+  EXPECT_EQ(mrpt::containers::yaml(m.at(1))["params"]["scan_side"].as<std::string>(), "point_covs");
+
+  // The scan covariances come after the GICP observation layer is filled:
+  const auto & pass2 = cfg["observations_filter_2nd_pass"].asSequence();
+  ASSERT_GE(pass2.size(), 2U);
+  EXPECT_EQ(
+    mrpt::containers::yaml(pass2.back())["class_name"].as<std::string>(),
+    "mp2p_icp_filters::FilterPointCovariances");
+  EXPECT_EQ(
+    mrpt::containers::yaml(pass2.at(pass2.size() - 2))["class_name"].as<std::string>(),
+    "mp2p_icp_filters::FilterMerge");
+}
+
+TEST(Pipelines, CellMapWindowRule)
+{
+  const auto window = [](double radius) {
+    return mapWindow("lidar3d-gicp-dual-cells.yaml", "remove_cells_farther_than", radius);
+  };
+  {
+    // Default: the same as the point map, max(200, R)
+    const ScopedEnv env(
+      {{"MOLA_CELLS_MAP_EXTENT", nullptr}, {"MOLA_INCREMENTAL_MAP_MIN_SIZE", nullptr}});
+    EXPECT_DOUBLE_EQ(window(67.0), 200.0);
+    EXPECT_DOUBLE_EQ(window(250.0), 250.0);
+  }
+  {
+    const ScopedEnv env(
+      {{"MOLA_CELLS_MAP_EXTENT", nullptr}, {"MOLA_INCREMENTAL_MAP_MIN_SIZE", "100"}});
+    EXPECT_DOUBLE_EQ(window(67.0), 100.0);
+  }
+  {
+    // The full override keeps its meaning:
+    const ScopedEnv env({{"MOLA_CELLS_MAP_EXTENT", "60"}});
+    EXPECT_DOUBLE_EQ(window(250.0), 60.0);
+  }
+}
+
+namespace
+{
+/** The decimate_method of the first-pass filter writing the given layer. */
+std::string decimationRuleOf(const mrpt::containers::yaml & cfg, const std::string & layer)
+{
+  for (const auto & f : cfg["observations_filter_1st_pass"].asSequence()) {
+    // A named copy: operator[] on a temporary yaml would leave a dangling proxy.
+    const mrpt::containers::yaml filter(f);
+    const auto & p = filter["params"];
+    if (
+      p.has("output_pointcloud_layer") && p["output_pointcloud_layer"].as<std::string>() == layer) {
+      return p["decimate_method"].as<std::string>();
+    }
+  }
+  return {};
+}
+}  // namespace
+
+TEST(Pipelines, DecimationRulePerStage)
+{
+  const auto file = (pipelinesDir() / "lidar3d-gicp.yaml").string();
+  const std::string first = "DecimateMethod::FirstPoint";
+  const std::string cta = "DecimateMethod::ClosestToAverage";
+  unsetEnv("MOLA_DECIMATE_METHOD");
+  unsetEnv("MOLA_DECIMATE_METHOD_ICP");
+
+  // Defaults: both stages keep the first point.
+  {
+    const auto cfg = mola::load_yaml_file(file);
+    EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_map"), first);
+    EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_icp"), first);
+  }
+  // The shared variable alone still sets both stages:
+  {
+    setEnv("MOLA_DECIMATE_METHOD", cta);
+    const auto cfg = mola::load_yaml_file(file);
+    unsetEnv("MOLA_DECIMATE_METHOD");
+    EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_map"), cta);
+    EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_icp"), cta);
+  }
+  // The ICP variable sets the ICP stage only:
+  {
+    setEnv("MOLA_DECIMATE_METHOD_ICP", cta);
+    const auto cfg = mola::load_yaml_file(file);
+    unsetEnv("MOLA_DECIMATE_METHOD_ICP");
+    EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_map"), first);
+    EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_icp"), cta);
+  }
+  // A pipeline that defines the shared rule sets both stages:
+  {
+    const auto cfg =
+      mola::load_yaml_file((pipelinesDir() / "lidar3d-default-voxelavg.yaml").string());
+    EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_map"), "DecimateMethod::VoxelAverage");
+    EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_icp"), "DecimateMethod::VoxelAverage");
+  }
 }
