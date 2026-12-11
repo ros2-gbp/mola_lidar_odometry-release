@@ -3,6 +3,9 @@
 ament_add_gtest(test_icp_prior test_icp_prior.cpp)
 target_link_libraries(test_icp_prior mola::mola_lidar_odometry)
 
+ament_add_gtest(test_prior_innovation test_prior_innovation.cpp)
+target_link_libraries(test_prior_innovation mola::mola_lidar_odometry)
+
 ament_add_gtest(test_gravity_leveler test_gravity_leveler.cpp)
 target_link_libraries(test_gravity_leveler mola::mola_lidar_odometry)
 
@@ -15,8 +18,11 @@ target_link_libraries(test_simplemap_leveling mola::mola_lidar_odometry mrpt::mr
 ament_add_gtest(test_keyframe_decider test_keyframe_decider.cpp)
 target_link_libraries(test_keyframe_decider mola::mola_lidar_odometry)
 
+ament_add_gtest(test_initial_level_check test_initial_level_check.cpp)
+target_link_libraries(test_initial_level_check mola::mola_lidar_odometry)
+
 ament_add_gtest(test_map_frame_relevel test_map_frame_relevel.cpp)
-target_link_libraries(test_map_frame_relevel mola::mola_lidar_odometry mrpt::mrpt_obs)
+target_link_libraries(test_map_frame_relevel mola::mola_lidar_odometry mrpt::mrpt_obs mrpt::mrpt_maps)
 
 ament_add_gtest(test_imu_scan_sync test_imu_scan_sync.cpp)
 target_link_libraries(test_imu_scan_sync mola::mola_lidar_odometry mrpt::mrpt_obs)
@@ -39,6 +45,10 @@ ament_add_gtest(test_pipelines_load test_pipelines_load.cpp
 )
 target_link_libraries(test_pipelines_load mola::mola_lidar_odometry mola::mola_yaml)
 
+# Out-of-range parameter values must be rejected at load time:
+ament_add_gtest(test_parameter_validation test_parameter_validation.cpp)
+target_link_libraries(test_parameter_validation mola::mola_lidar_odometry mola::mola_yaml)
+
 # The launch file's choice of the odometry for the global search motion:
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 ament_add_test(test_launch_global_search_motion
@@ -51,6 +61,13 @@ ament_add_test(test_launch_global_search_motion
 # The dataset-profile library's choice of state estimator class:
 ament_add_test(test_dataset_profile_estimator
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_dataset_profile_estimator.sh
+    ${mola_lidar_odometry_SOURCE_DIR}/scripts/lib/dataset-profile.sh
+  GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+)
+
+# ... and of the odometry pipeline, against a caller's own choice:
+ament_add_test(test_dataset_profile_pipeline
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_dataset_profile_pipeline.sh
     ${mola_lidar_odometry_SOURCE_DIR}/scripts/lib/dataset-profile.sh
   GENERATE_RESULT_FOR_RETURN_CODE_ZERO
 )
@@ -202,6 +219,24 @@ target_link_libraries(test_lidar_odometry_kitti
   mola::mola_state_estimation_simple
 )
 
+# The same run with the per-registration prior log (and the covariance scale
+# knob) enabled: the trajectory must stay within the same bounds.
+ament_add_gtest(test_lidar_odometry_kitti_prior_log test_lidar_odometry_rawlog.cpp
+  ENV LO_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML}
+  ENV LO_STATE_ESTIM_YAML=${DEFAULT_STATE_ESTIMATOR_YAML}
+  ENV LO_TEST_RAWLOG=${KITTI00_DATASET_FILE}
+  ENV LO_TEST_GT_TUM=${KITTI00_GT_TUM}
+  ENV MOLA_PROFILER=false
+  ENV MOLA_LO_PRIOR_DIAG_LOG=${CMAKE_CURRENT_BINARY_DIR}/kitti_prior_diag_log-%p.csv
+  ENV MOLA_DIAG_REG_COV_SCALE=2.0
+)
+target_link_libraries(test_lidar_odometry_kitti_prior_log
+  mrpt::mrpt_obs
+  mola::mola_state_estimation_simple
+  mola::mola_lidar_odometry
+  mola::mola_state_estimation_simple
+)
+
 
 # LIO Test: from rawlog file, using MULRAN fragment (incl IMU,GPS)
 # ------------------------------------------------------------------
@@ -309,26 +344,8 @@ endif()
 
 # Test: real ROS 2 launch with a rosbag2, local map published (or not) as a point cloud
 # -----------------------------------------------------------------------------------
-# With MRPT 3, the default local map class (a keyframe map, not a points map)
-# only reaches ROS through CMetricMap::asPointsMapView(), overridden in
-# mola_metric_maps. Check both in the headers we build against:
-set(LOCALMAP_REACHES_ROS FALSE)
-get_target_property(_mrpt_obs_incs mrpt::mrpt_obs INTERFACE_INCLUDE_DIRECTORIES)
-get_target_property(_mola_maps_incs mola::mola_metric_maps INTERFACE_INCLUDE_DIRECTORIES)
-find_file(_CMETRICMAP_H mrpt/maps/CMetricMap.h PATHS ${_mrpt_obs_incs} NO_DEFAULT_PATH)
-find_file(_KFM_H mola_metric_maps/KeyframePointCloudMap.h PATHS ${_mola_maps_incs} NO_DEFAULT_PATH)
-if(_CMETRICMAP_H AND _KFM_H)
-  file(STRINGS ${_CMETRICMAP_H} _mrpt_has_view REGEX "define MRPT_HAS_METRIC_MAP_POINTS_VIEW")
-  file(STRINGS ${_KFM_H} _kfm_has_view REGEX "asPointsMapView")
-  if(_mrpt_has_view AND _kfm_has_view)
-    set(LOCALMAP_REACHES_ROS TRUE)
-  endif()
-endif()
-
 find_package(launch_testing_ament_cmake QUIET)
-if(NOT LOCALMAP_REACHES_ROS)
-  message(STATUS "Skipping test_ros2_local_map_publishing: MRPT or mola_metric_maps lack CMetricMap::asPointsMapView()")
-elseif(launch_testing_ament_cmake_FOUND AND EXISTS ${RSLIDAR_DATASET_FILE})
+if(launch_testing_ament_cmake_FOUND AND EXISTS ${RSLIDAR_DATASET_FILE})
   add_launch_test(test_ros2_local_map_publishing.py
     TARGET test_ros2_local_map_publishing
     TIMEOUT 400
