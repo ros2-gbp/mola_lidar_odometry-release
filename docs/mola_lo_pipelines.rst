@@ -312,6 +312,65 @@ ____________________________________________
 
 |
 
+.. _mola_lo_cells_pipeline:
+
+5. Scan against a map of surface statistics (``lidar3d-cells.yaml``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+An experimental alternative to the GICP pipeline, with the same inputs, de-skew, decimation and acceptance. The
+local map holds no points: a ``mola::VoxelStatsMap`` (layer ``cells``) keeps the running mean and scatter of each
+0.5 m cell, with equal weight per scan, and offers a plane or Gaussian model in metric units once a cell has seen
+``MOLA_CELLS_MIN_SCANS`` scans. ``mp2p_icp::Matcher_VoxelCell`` pairs each ``decimated_for_icp`` point, with the
+covariance of its own 2 m neighborhood in the scan (``mp2p_icp_filters::FilterPointCovariances``, in
+m\ :sup:`2`), with the cell it falls in, as cov2cov pairings, so the solver is the GICP one.
+
+A cell update is cheap, so the map is fed every 0.2 m / 2 deg (``MOLA_MIN_XYZ_BETWEEN_MAP_UPDATES``,
+``MOLA_MIN_ROT_BETWEEN_MAP_UPDATES``) instead of at the keyframe spacing of the point-map pipelines.
+
+Its knobs (all optional): ``MOLA_CELLS_WEIGHT`` (scale of every pairing's information, default 1),
+``MOLA_CELLS_PAIRS_REF`` (each pairing weighs ``N_ref / N``, default 3000), ``MOLA_CELLS_RESIDUAL_SIGMA``
+(0.01 m), ``MOLA_CELLS_NEIGHBOR_FALLBACK`` (true), ``MOLA_CELLS_VOXEL_SIZE`` (0.5 m), ``MOLA_CELLS_MIN_SCANS``
+(5), ``MOLA_CELLS_PLANE_MAX_THICKNESS`` (0.03 m), ``MOLA_CELLS_PLANE_MIN_RATIO`` (20),
+``MOLA_CELLS_MAP_INPUT_LAYER`` (``decimated_for_map``), ``MOLA_CELLS_MAP_EXTENT`` (half side of the cube of cells
+kept; if set, its value is used as given, otherwise the default is
+``max(MOLA_INCREMENTAL_MAP_MIN_SIZE, 1.0*ESTIMATED_OBSERVATION_RADIUS)``, the same as the point map's), ``MOLA_CELLS_SCAN_COV_KNN``
+(20), ``MOLA_CELLS_SCAN_COV_RADIUS`` (2 m); see the block files for the rest.
+
+``lidar3d-gicp-dual-cells.yaml`` keeps the GICP point map and adds the cell layer next to it, as a second cov2cov
+block in the same solve. A metric cell pairing carries 10-20x the information of a GICP one, so its share is set with
+``MOLA_CELLS_WEIGHT`` (default 0.25). Two environment variables select its blocks:
+
+- ``MOLA_CELLS_FEED``: ``keyframes`` (default), the cell layer gets the point map's keyframes only; ``between``, it also
+  gets a scan every 0.2 m / 2 deg between them (``MOLA_CELLS_MIN_XYZ_BETWEEN_UPDATES``,
+  ``MOLA_CELLS_MIN_ROT_BETWEEN_UPDATES``), while the point map keeps its keyframe spacing.
+- ``MOLA_CELLS_SCAN_SIDE``: ``points`` (default), the decimated scan points; ``point_covs``, the same points with their
+  2 m k-NN covariances; ``keypoints``, a scan layer of its own (``decimated_for_cells``): one point per 1 m voxel
+  (``MOLA_CELLS_KEYPOINT_VOXEL``), the representative closest to the voxel average, chosen among those of a 0.25 m
+  grid (``MOLA_CELLS_KEYPOINT_FINE_VOXEL``, layer ``cells_keypoints_fine``): evenly spread points from the middle of
+  their voxels, rather than the first point of each voxel in scan order. ``MOLA_CELLS_MAP_INPUT_LAYER`` set to
+  ``cells_keypoints_fine`` also feeds the cells from that 0.25 m layer.
+
+The Oxford Spires, FoMo, GrandTour, BotanicGarden, Newer College and VBR dataset profiles run this
+pipeline by default, with ``MOLA_CELLS_FEED=between``,
+``MOLA_CELLS_NEIGHBOR_FALLBACK=false``, ``MOLA_CELLS_SCAN_SIDE=keypoints`` and
+``MOLA_CELLS_MAP_INPUT_LAYER=cells_keypoints_fine``; on those profiles, ``MOLA_MAP_MODE=default`` restores the single
+point map pipeline (``dual-cells``, the profile default, selects this one). The dual cells pipeline needs a mola
+built with ``mola::VoxelStatsMap`` (against an ``mp2p_icp`` with ``NearestCellCapable``); without it, those profiles
+fail rather than falling back, so mp2p_icp, mola and mola_lidar_odometry are released together.
+
+.. dropdown:: YAML listing
+    :icon: code-review
+
+    File: `mola_lidar_odometry/pipelines/lidar3d-cells.yaml <https://github.com/MOLAorg/mola_lidar_odometry/blob/develop/pipelines/lidar3d-cells.yaml>`_
+
+    .. literalinclude:: ../../../mola_lidar_odometry/pipelines/lidar3d-cells.yaml
+       :language: yaml
+
+|
+
+____________________________________________
+
+|
+
 .. _mola_lo_pipeline_blocks:
 
 Pipeline blocks
@@ -350,7 +409,7 @@ reaches every pipeline at once.
      - all 3D
    * - ``imu-gravity.yaml``
      - ``MOLA_LO_BLOCK_IMU_GRAVITY``
-     - Verticality prior from the IMU (or from an odometry source), and online map-frame gravity estimation
+     - Online map-frame gravity estimation from the IMU (optional map-frame re-level)
      - GICP
    * - ``runtime.yaml``
      - ``MOLA_LO_BLOCK_RUNTIME``
@@ -649,12 +708,31 @@ Sensor inputs: LiDAR
   ``MOLA_GYRO_ROTATION_PRIOR_SIGMA_DEG_PER_S`` (Default: ``0.5`` [deg/s]) times the interval. It
   constrains rotations the scene does not (e.g. yaw with few distinctive structures in view), and
   is inert without an IMU. It uses the gyroscope bias of an IMU bias source when one is active
-  (e.g. the smoother with ``MOLA_NAVSTATE_IMU_BIAS_TRACKING=true``); otherwise the raw readings.
+  (e.g. the smoother with IMU preintegration, by default in versions with
+  ``imu_bias_from_preintegration``, or with ``MOLA_NAVSTATE_IMU_BIAS_TRACKING=true``); otherwise the
+  raw readings.
   Measured with an IMU on 37 sequences (hand-held, legged and wheeled): it lowered the error of
   hand-held runs in a large building by up to 60%, was neutral on most others, and made a few
   worse (up to x1.8). On a hand-held rig with a MEMS gyroscope biased by ~0.7 deg/s and no bias
   source, it bent the whole trajectory (meters of error, doubled walls). Enable it for IMUs with a
   small or estimated bias.
+
+- ``MOLA_LO_PRIOR_COV_FROM_INNOVATION`` (Default: ``false``): builds the covariance of the ICP
+  pose prior from the running statistics of the prior-free innovation (the registration the
+  point pairings alone would give, relative to the prediction), plus flat floors
+  ``MOLA_LO_PRIOR_COV_INNOVATION_FLOOR_LIN`` (Default: ``0.02`` [m]) and
+  ``MOLA_LO_PRIOR_COV_INNOVATION_FLOOR_ANG`` (Default: ``0.005`` [rad]), instead of the state
+  estimator's prediction covariance. The prior then stays safe whatever the scale of the
+  registration covariance (by default that covariance is pessimistic, which keeps the prior weak).
+  The estimator's covariance is still used until the statistics are ready (the first
+  ``MOLA_LO_PRIOR_COV_INNOVATION_MIN_SAMPLES`` registrations), and always with an mp2p_icp that does
+  not report the pairing information (``MP2P_ICP_HAS_MEASUREMENT_INFORMATION``; a warning at start).
+  It does not improve accuracy on its own: on 14 LiDAR-inertial sequences it was neutral on most,
+  and worse along a long tunnel and on a stairwell. Other knobs:
+  ``MOLA_LO_PRIOR_COV_INNOVATION_TAU`` (``10`` [s], time constant of the statistics),
+  ``MOLA_LO_PRIOR_COV_INNOVATION_MIN_SAMPLES`` (``10``) and
+  ``MOLA_LO_PRIOR_COV_INNOVATION_KEEP_ANCHOR`` (``false``: add the last registration
+  covariance).
 
 - ``MOLA_ABS_MIN_SENSOR_RANGE`` (Default: ``5.0`` [m]): Absolute minimum for the otherwise
   automatically detected observation radius (see ``ESTIMATED_OBSERVATION_RADIUS``).
@@ -667,6 +745,14 @@ Sensor inputs: LiDAR
   filter. ``true``: L-infinity cube around ``base_link``, which covers a vehicle footprint. ``false``:
   Euclidean sphere, which keeps the closest structure along the cube's diagonals (narrow stairwells and
   corridors). The hand-held dataset profiles set it to ``false``.
+
+- ``MOLA_SPARSE_SCAN_REFILTER`` (Default: ``true``): The range filter follows the observation radius of
+  recent scans, so when the sensor suddenly sees only nearby surfaces (e.g. a hand-held sensor brought
+  close to a wall), its minimum range can remove every point. If enabled, a scan whose ``decimated_for_icp``
+  layer keeps fewer than ``MOLA_SPARSE_SCAN_REFILTER_MIN_POINTS`` (Default: ``200``) points is filtered again
+  with the radius of that scan alone (the 0.98 quantile of its point norms, at least
+  ``MOLA_ABS_MIN_SENSOR_RANGE``), if smaller. Every parameter derived from ``ESTIMATED_OBSERVATION_RADIUS``
+  takes that radius for that scan only. Scans with enough points are not affected.
 
 Sensor inputs: IMU (optional)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -689,57 +775,15 @@ Sensor inputs: IMU (optional)
   but you still want to use gyroscope for precise deskewing in LIO.
 
 
-IMU gravity correction (pitch/roll)
-"""""""""""""""""""""""""""""""""""""
-
-When an IMU is available, MOLA-LO can use the accelerometer readings to
-continuously estimate the gravity direction and inject it as a **pitch/roll
-constraint** into the ICP prior. This prevents vertical drift in the LiDAR
-odometry output without requiring a full factor-graph smoother.
-
-The feature averages recent accelerometer samples in a circular buffer,
-rotates the result to the vehicle frame using the IMU ``sensorPose``
-extrinsics, and derives pitch and roll from the gravity direction.
-
-.. note::
-
-   This feature acts on the ICP prior independently of the
-   ``StateEstimationSmoother`` gravity factor. Both can be active simultaneously.
-
-- ``MOLA_IMU_GRAVITY_CORRECTION`` (Default: ``true``): Set to ``false`` to disable
-  accelerometer-based pitch/roll correction of the ICP prior. Safe to leave
-  enabled even without an IMU: when no IMU data is present the correction is
-  silently skipped.
-
-- ``MOLA_IMU_GRAVITY_SIGMA_DEG`` (Default: ``2.0`` [deg]): Standard deviation of the
-  gravity-derived pitch/roll prior. Lower values give more trust to the IMU.
-  Typical range: 1-5 deg.
-
-- ``MOLA_IMU_GRAVITY_AVG_SAMPLES`` (Default: ``20``): Number of recent accelerometer
-  samples to average for the gravity estimate. The correction activates as soon as
-  3 samples are available, even if the full window has not filled yet.
-
-- ``MOLA_IMU_GRAVITY_MAX_AGE`` (Default: ``2.0`` [s]): Maximum age in seconds for
-  accelerometer samples used in the gravity average. Samples older than this are
-  discarded, ensuring the estimate reflects current orientation rather than stale
-  data. Set to ``0`` to disable age filtering.
-
-
 Sensor inputs: Wheels odometry (optional)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Wheel (or other) odometry readings are fused by the state estimator, not by the pipeline. The shipped
 launch files forward them under the **sensor label** ``MOLA_ODOM_SENSOR_LABEL`` (default ``odom_wheels``).
-The pipeline itself only uses an odometry label in these optional features:
+The pipeline itself uses an odometry label in optional features such as:
 
 - ``MOLA_DESKEW_ODOMETRY_NAME`` (Default: empty, disabled): **Sensor label** of an odometry source (e.g. leg
   or wheel odometry) whose velocity is used to de-skew each sweep, instead of the state estimator's.
-
-- ``MOLA_ODOM_VERTICALITY`` (Default: ``false``): use the attitude of an odometry source as a pitch/roll
-  constraint of the ICP prior, with ``MOLA_ODOM_VERTICALITY_LABEL`` (Default: ``odom_wheels``),
-  ``MOLA_ODOM_VERTICALITY_SIGMA_DEG`` (Default: ``1.0``) and ``MOLA_ODOM_VERTICALITY_MAX_AGE``
-  (Default: ``0.5`` [s]). That source must provide a full 3D pose (``nav_msgs/Odometry`` forwarded as a
-  robot pose), since planar odometry has no pitch or roll.
 
 Sensor inputs: GPS (GNSS) (optional)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -763,7 +807,7 @@ Sensor inputs: GPS (GNSS) (optional)
 - ``MOLA_ATTITUDE_IMU_NAME`` (Default: empty, disabled): **Sensor label** (or regex) of a second IMU whose
   readings are only stored into simple-map keyframes, instead of those of ``MOLA_IMU_NAME``. Use it for an external
   AHRS providing absolute attitude (azimuth), which ``mola-sm-georeferencing`` uses to observe the map yaw, while
-  the LiDAR's own IMU keeps doing de-skew and gravity alignment.
+  the LiDAR's own IMU keeps doing de-skew and the initial leveling.
   With ``mola-lidar-odometry-cli`` and rosbag2 input, setting the topic in ``MOLA_ATTITUDE_IMU_TOPIC`` is enough
   (the label ``imu_attitude`` is assigned automatically).
 
@@ -859,25 +903,36 @@ Adaptive threshold
 
 The adaptive threshold controls the ICP matching window (sigma), following the approach of KISS-ICP.
 
-- ``MOLA_SIGMA_INITIAL`` (Default: ``0.50`` [m]): Initial sigma value at startup.
+- ``MOLA_SIGMA_INITIAL`` (Default: ``0.50`` [m]): Initial sigma value at startup. If it lies outside
+  ``[MOLA_SIGMA_MIN_MOTION, MOLA_SIGMA_MAX_MOTION]``, it is clamped into that range with a warning.
 
-- ``MOLA_SIGMA_MIN_MOTION`` (Default: ``0.04`` [m]): Absolute minimum for sigma.
+- ``MOLA_SIGMA_MIN_MOTION`` (Default: ``0.50`` [m]; ``0.04`` in ``lidar2d``): Absolute minimum for sigma. Must not
+  exceed ``MOLA_SIGMA_MAX_MOTION``.
 
-- ``MOLA_SIGMA_MAX_MOTION`` (Default: ``0.50`` [m]; GICP and ICP pipelines): Upper cap for sigma.
-  Named ``MOLA_SIGMA_MAX`` in the NDT pipeline with a default of ``0.5`` [m].
+- ``MOLA_SIGMA_MAX_MOTION`` (Default: ``2.00`` [m]): Upper cap for sigma.
+
+- ``MOLA_SIGMA_MAX_STEP`` (Default: ``0.05`` [m]): Largest change of sigma per scan, before the low-pass filter.
+  Must be ``>= 0``.
+
+- ``MOLA_SIGMA_CONTROLLER_QUALITY_SETPOINT`` (Default: ``0.85``): ICP quality the controller drives towards, in
+  ``[0,1]``.
+
+- ``MOLA_SIGMA_CONTROLLER_GAIN`` (Default: ``2.0``): Proportional gain of the controller. Must be ``> 0``.
 
 - ``MOLA_ADAPT_THRESHOLD_ALPHA`` (Default: ``0.90``): Alpha parameter of the IIR low-pass filter for the adaptive
-  threshold proportional controller (refer to the paper).
+  threshold proportional controller (refer to the paper), in ``[0,1)``.
 
-- ``MOLA_ADAPT_THRESHOLD_RECOVER`` (Default: ``false``): If enabled, sigma is grown multiplicatively after a streak
+- ``MOLA_ADAPT_THRESHOLD_RECOVER`` (Default: ``true``): If enabled, sigma is grown multiplicatively after a streak
   of bad ICP results, up to ``MOLA_SIGMA_MAX_MOTION``, allowing the matcher window to re-open and ICP to recover
   from sustained failure.
 
-- ``MOLA_ADAPT_THRESHOLD_RECOVER_AFTER_N_BAD`` (Default: ``5``): Number of consecutive bad ICP results before
+- ``MOLA_ADAPT_THRESHOLD_RECOVER_AFTER_N_BAD`` (Default: ``2``): Number of consecutive bad ICP results before
   recovery growth kicks in, when ``MOLA_ADAPT_THRESHOLD_RECOVER`` is enabled.
 
-- ``MOLA_ADAPT_THRESHOLD_RECOVER_GROWTH_FACTOR`` (Default: ``1.5``): Multiplicative growth factor applied to sigma
+- ``MOLA_ADAPT_THRESHOLD_RECOVER_GROWTH_FACTOR`` (Default: ``2.0``): Multiplicative growth factor applied to sigma
   per bad frame during recovery.
+
+Out-of-range values of these parameters stop the module at startup with an error that names the parameter.
 
 
 Prediction plausibility and stall recovery
@@ -891,8 +946,12 @@ Prediction plausibility and stall recovery
 
 - ``MOLA_STALL_RECOVERY`` (Default: ``true``): If ICP fails and there is no usable prediction, the pose cannot move,
   and no later scan can register against the map either. After ``MOLA_STALL_RECOVERY_AFTER_N_SCANS`` (Default:
-  ``5``) such consecutive scans, the local map restarts at the last pose and the state estimator is reset. The
-  trajectory is kept. Never applied to a loaded map, or with local map updates disabled.
+  ``5``) such consecutive scans, the local map restarts at the last registered pose and the state estimator is
+  reset. The trajectory is kept. Never applied to a loaded map, or with local map updates disabled.
+
+- ``MOLA_STALL_RECOVERY_AT_LAST_POSE`` (Default: ``true``): Restart the local map at the last output pose instead of
+  the last registered one. That pose may come from predictions: this helps when registration was lost while the
+  predictions stayed plausible, since they carry the motion made meanwhile; it hurts if the predictions ran away.
 
 
 Local map update
@@ -903,6 +962,11 @@ Local map update
 
 - ``MOLA_MIN_ROT_BETWEEN_MAP_UPDATES`` (In degrees. Default: heuristic formula, see YAML file): Minimum angle in degrees
   between updates to the local map.
+
+  A pipeline file can also feed some layers between keyframes (e.g. a map of cell statistics, whose update is cheap):
+  an ``insert_observation_between_keyframes`` filter list, in the format of ``insert_observation_into_local_map``,
+  with its own distance policy in ``params.local_map_updates.between_keyframes`` (the same keys), measured against
+  the scans inserted by either list.
 
 - ``MOLA_LOCAL_MAP_MAX_SIZE`` (In meters; default: heuristic formula, see YAML file): Parts of the local metric map farther
   away than this distance, measured from the current robot pose, will be removed. This saves memory and avoids
@@ -944,9 +1008,23 @@ Observation filter pipeline
   file applied to raw observations before any built-in filtering. Use this to inject custom filters (e.g. a ring-based
   ground filter or a sector masking filter) without modifying the main pipeline file.
 
-- ``MOLA_CLOUD_DECIMATION_VOXEL_SIZE`` (Default: ``0.15`` [m] for map, ``0.10`` [m] for ICP; GICP pipeline only):
-  Minimum voxel size for adaptive decimation of point clouds. The GICP pipeline uses two separate decimation stages;
-  this sets the floor voxel size for both. See also ``MOLA_DECIMATED_POINTS_MAP`` and ``MOLA_DECIMATED_POINTS_ICP``.
+- ``MOLA_CLOUD_DECIMATION_VOXEL_SIZE_MAP`` (Default: ``0.15`` [m]) and ``MOLA_CLOUD_DECIMATION_VOXEL_SIZE_ICP``
+  (Default: ``0.10`` [m]; GICP pipeline only): Voxel size of each of the two adaptive decimation stages, the cloud
+  inserted into the local map and the cloud registered with ICP (taken from the former). The older single
+  ``MOLA_CLOUD_DECIMATION_VOXEL_SIZE`` has no effect, and a warning is printed if it is set. See also ``MOLA_DECIMATED_POINTS_MAP`` and
+  ``MOLA_DECIMATED_POINTS_ICP``.
+
+- ``MOLA_DECIMATE_METHOD`` (Default: ``DecimateMethod::FirstPoint``; GICP pipeline only): Which point represents each
+  voxel in both decimation stages (``FirstPoint``, ``RotatingIndex``, ``ClosestToAverage``, ``VoxelAverage``,
+  ``RandomPoint``).
+
+- ``MOLA_DECIMATE_METHOD_ICP`` (Default: the value of ``MOLA_DECIMATE_METHOD``; GICP pipeline only): The same, for the
+  ICP stage alone. With ``MOLA_ICP_POINTS=keypoints``, the Oxford Spires and FoMo profiles set it to
+  ``ClosestToAverage`` with a 1 m ICP voxel: ``FirstPoint`` keeps the first point of each voxel in the sensor's order,
+  a sample biased towards where the sweep enters the voxel. ``MOLA_ICP_POINTS=default`` restores their previous ICP
+  layer. Which one the profile picks depends on the map mode: ``keypoints`` with ``MOLA_MAP_MODE=default``, and
+  ``default`` with ``MOLA_MAP_MODE=dual-cells``, which is the profile default (the measured dual cells setup keeps the
+  previous ICP layer).
 
 - ``MOLA_DECIMATED_POINTS_MAP`` (Default: ``10000``; GICP pipeline only): Target point count for the cloud inserted
   into the local map after adaptive decimation.
@@ -974,7 +1052,7 @@ ICP settings
   size at which down-weighting sets in, in sigmas of the whitened residual (normalized covariance units for
   the GICP pipeline). Replaces ``MOLA_LO_ROBUST_KERNEL_PARAM``, which named the square of this quantity: its
   ``6.0`` and this ``sqrt(6.0)`` are the same kernel, so the shipped behavior is unchanged. Exporting the old
-  variable name has no effect. Only the GICP-family pipelines read this variable; the adaptive
+  variable name has no effect, and prints a warning. Only the GICP-family pipelines read this variable; the adaptive
   point-to-point, NDT and 2D ones set their kernel scale from their own ``ADAPTIVE_THRESHOLD_SIGMA``
   schedule, and ignore it.
 
@@ -1000,10 +1078,22 @@ ICP settings
 
 The following only apply when ``MOLA_LOCALMAP_CLASS=mola::IncrementalPointCloud``:
 
-- ``MOLA_INCREMENTAL_MAP_MAX_SIZE`` (Default: ``max(100.0, 1.0*ESTIMATED_OBSERVATION_RADIUS)`` [m]): **Half side**
+- ``MOLA_INCREMENTAL_MAP_MAX_SIZE`` (Default: unset, i.e.
+  ``max(MOLA_INCREMENTAL_MAP_MIN_SIZE, 1.0*ESTIMATED_OBSERVATION_RADIUS)`` [m]): **Half side**
   of the axis-aligned cube of points kept around the robot; everything outside it is evicted on each map update.
-  Unlike the keyframe map's ``MOLA_LOCAL_MAP_MAX_SIZE``, which is a radius over keyframe *centers*, here every
+  If set, its value replaces the whole rule, as before this default existed (``0`` or a negative value disables
+  eviction). Unlike the keyframe map's
+  ``MOLA_LOCAL_MAP_MAX_SIZE``, which is a radius over keyframe *centers*, here every
   point inside the cube is kept in a single tree and rendered, so memory and matching cost grow with this size.
+
+- ``MOLA_INCREMENTAL_MAP_MIN_SIZE`` (Default: ``200.0`` [m]): Floor of the default cube half side above. A point
+  is evicted at a map update once it is outside the cube, i.e. farther than the resolved half side
+  (``max(MIN_SIZE, R)``) from the robot along some axis; a place left that far behind is no longer in the map when
+  the platform comes back, and the return is pure odometry. With 100 m (the floor before this variable existed)
+  such returns drifted on long walks over a large site; 200 m was neutral or better on most sequences of a 96-sequence corpus, with ~1.0-1.4x the map memory
+  depending on the site. Unlike the rest of this list, it also applies whatever the point-map class: it is the
+  floor of the cell layer's default window too (``MOLA_CELLS_MAP_EXTENT`` unset), in the dual-cells pipelines and
+  in ``lidar3d-cells.yaml``.
 
 - ``MOLA_INCREMENTAL_MAP_INDEX_TYPE`` (Default: empty, i.e. the class default, ``PointIndexType::VoxelHash``):
   The spatial index answering the map's nearest-neighbor queries, ``PointIndexType::VoxelHash`` or
