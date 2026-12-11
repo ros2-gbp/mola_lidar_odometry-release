@@ -92,8 +92,7 @@
 #include <mola_input_paris_luco_dataset/ParisLucoDataset.h>
 #endif
 
-// Older mola_kernel versions lack parallelism.h: no thread cap then.
-#if defined(MOLA_LO_CLI_HAS_TBB) && __has_include(<mola_kernel/utils/parallelism.h>)
+#if defined(MOLA_LO_CLI_HAS_TBB)
 #include <mola_kernel/utils/parallelism.h>
 #include <tbb/global_control.h>
 #define MOLA_LO_CLI_CAP_THREADS
@@ -341,9 +340,9 @@ struct Cli
         .add_option(
           "--module-pose-as-observation", arg_moduleAttitudeLabel.value,
           "Republish each --module's own localization updates as a CObservationRobotPose under "
-          "this sensor label, so the LiDAR odometry can consume them directly (e.g. as the "
-          "verticality reference of imu_gravity_correction.odometry_attitude). Without this the "
-          "module reaches the odometry only through the state estimator's motion prior.")
+          "this sensor label, so the LiDAR odometry can consume them directly (e.g. as "
+          "deskew_odometry_sensor_label). Without this the module reaches the odometry only "
+          "through the state estimator's motion prior.")
         ->option_text("visual_odom_pose");
     arg_moduleParams.opt = cmd
                              .add_option(
@@ -1627,6 +1626,35 @@ int main_odometry(Cli & cli)
     }
     return sf;
   };
+
+  // Appends one sample of the state estimator's fused path at `tSample`, with the
+  // optional gravity/wall leveling. `tSample` must be the newest registered scan:
+  // the wall reader's window ends there, and some estimators keep only their
+  // latest state, so an older stamp would get an extrapolation from it.
+  const auto appendFusedPathSample = [&](const mrpt::Clock::time_point & tSample) {
+    const auto st = stateEstimatorAsNavState->estimated_navstate(tSample, estimatorOutFrame);
+    if (!st.has_value()) {
+      return;
+    }
+    auto p = st->pose.mean;
+    if (fusedLeveler) {
+      if (wallReader) {
+        // A wall reading from the scans up to this pose comes first:
+        std::optional<mola::WallUpReader::Reading> wr;
+        {
+          auto lck = mrpt::lockHelper(wallReaderMtx);
+          wr = wallReader->read(mrpt::Clock::toDouble(tSample));
+        }
+        if (wr) {
+          fusedLeveler->add_up_reading(wr->t, wr->up, wr->up_cov, wr->place);
+        }
+      }
+      fusedPathBeforeLeveling->insert(tSample, p.asTPose());
+      p = fusedLeveler->add_pose(mrpt::Clock::toDouble(tSample), p);
+    }
+    outFusedPath->insert(tSample, p.asTPose());
+    lastFusedSampleStamp = tSample;
+  };
   DatasetReadAhead readAhead(
     readDatasetEntry, firstDatasetEntry, std::max(firstDatasetEntry, lastDatasetEntry),
     READ_AHEAD_DEPTH);
@@ -1806,27 +1834,7 @@ int main_odometry(Cli & cli)
 
       const auto tSample = liodom->newestTrajectoryStamp().value_or(obs->timestamp);
       if (!lastFusedSampleStamp || tSample > *lastFusedSampleStamp) {
-        const auto st = stateEstimatorAsNavState->estimated_navstate(tSample, estimatorOutFrame);
-        if (st.has_value()) {
-          auto p = st->pose.mean;
-          if (fusedLeveler) {
-            if (wallReader) {
-              // A wall reading from the scans up to this pose comes first:
-              std::optional<mola::WallUpReader::Reading> wr;
-              {
-                auto lck = mrpt::lockHelper(wallReaderMtx);
-                wr = wallReader->read(mrpt::Clock::toDouble(tSample));
-              }
-              if (wr) {
-                fusedLeveler->add_up_reading(wr->t, wr->up, wr->up_cov, wr->place);
-              }
-            }
-            fusedPathBeforeLeveling->insert(tSample, p.asTPose());
-            p = fusedLeveler->add_pose(mrpt::Clock::toDouble(tSample), p);
-          }
-          outFusedPath->insert(tSample, p.asTPose());
-          lastFusedSampleStamp = tSample;
-        }
+        appendFusedPathSample(tSample);
       }
     }
 
@@ -1843,8 +1851,19 @@ int main_odometry(Cli & cli)
 
   // The dataset is over, so scans still waiting for IMU data covering their
   // time span will never get it. Process them now, before reading the results
-  // below, or the tail of the trajectory is lost:
-  liodom->flushPendingLidarScans();
+  // below, or the tail of the trajectory is lost. Each scan the flush completes
+  // gets its fused-path sample right after it, as in the loop above, while the
+  // estimator still holds its state:
+  if (outFusedPath) {
+    liodom->flushPendingLidarScans([&]() {
+      const auto tNewest = liodom->newestTrajectoryStamp();
+      if (tNewest && (!lastFusedSampleStamp || *tNewest > *lastFusedSampleStamp)) {
+        appendFusedPathSample(*tNewest);
+      }
+    });
+  } else {
+    liodom->flushPendingLidarScans();
+  }
 
   for (auto & m : extraModules) {
     m->onQuit();
