@@ -11,6 +11,28 @@ import os
 import re
 
 
+def level_start_from_imu(context):
+    """
+    Take pitch and roll of the first pose from the IMU, unless the user chose how
+    to start: `initial_localization_method`, a known `initial_pose` (or the environment
+    variables of any of both), or an initial map to localize in. Without any IMU data it
+    starts as by default, after a few seconds.
+    """
+    method, timeout = 'MOLA_LO_INITIAL_LOCALIZATION_METHOD', 'MOLA_LO_INITIAL_IMU_NO_DATA_TIMEOUT'
+    env_vars = (method, 'MOLA_INITIAL_PITCH', 'MOLA_INITIAL_ROLL')
+    chosen_by_user = any(v in os.environ for v in env_vars) or any(
+        LaunchConfiguration(arg).perform(context).strip().strip('"')
+        for arg in ('initial_localization_method', 'initial_pose',
+                    'mola_initial_map_mm_file', 'mola_initial_map_sm_file'))
+    if chosen_by_user:
+        return []
+
+    actions = [SetEnvironmentVariable(name=method, value='InitLocalization::PitchAndRollFromIMU')]
+    if timeout not in os.environ:
+        actions.append(SetEnvironmentVariable(name=timeout, value='5.0'))
+    return actions
+
+
 def resolve_gnss_mode(context, *args, **kwargs):
     """
     Translate the user-facing `gnss_mode` into the low-level env vars that
@@ -22,6 +44,8 @@ def resolve_gnss_mode(context, *args, **kwargs):
                        but do not affect state estimation (useful for offline
                        post-processing georeferencing).
       - live_georef  : estimate the enu->map transform online. Requires smoother.
+                       The first pose is leveled with the IMU, since a tilted
+                       map cannot be aligned with GNSS (see level_start_from_imu()).
       - relocalize   : use GNSS to auto-initialize localization in a loaded
                        geo-referenced map. Requires smoother + initial map.
 
@@ -52,6 +76,7 @@ def resolve_gnss_mode(context, *args, **kwargs):
         if not user_geo_ref:
             actions.append(SetEnvironmentVariable(
                 name='MOLA_ESTIMATE_GEO_REF', value='True'))
+        actions.extend(level_start_from_imu(context))
     elif mode == 'relocalize':
         if not use_smoother:
             raise RuntimeError(
@@ -450,7 +475,12 @@ def generate_launch_description():
         name='MOLA_TF_MAP', value=LaunchConfiguration('mola_state_estimator_reference_frame'))
 
     mola_lo_pipeline_arg = DeclareLaunchArgument(
-        "mola_lo_pipeline", default_value="../pipelines/lidar3d-default.yaml", description="The LiDAR-Odometry pipeline configuration YAML file defining the LO system.")
+        "mola_lo_pipeline",
+        default_value=os.environ.get('MOLA_ODOMETRY_PIPELINE_YAML') or
+        '../pipelines/lidar3d-default.yaml',
+        description="The LiDAR-Odometry pipeline configuration YAML file defining the LO system. "
+                    "Default: MOLA_ODOMETRY_PIPELINE_YAML from the environment, else the default "
+                    "pipeline. For LiDAR alone, ../pipelines/lidar3d-gicp.yaml is recommended.")
     mola_lo_pipeline_env_var = SetEnvironmentVariable(
         name='MOLA_ODOMETRY_PIPELINE_YAML', value=LaunchConfiguration('mola_lo_pipeline'))
 
@@ -501,7 +531,8 @@ def generate_launch_description():
         description="Initial-localization method. Options: InitLocalization::FixedPose (start at identity or given pose), "
                     "InitLocalization::FromStateEstimator (wait for smoother convergence, e.g. from GNSS), "
                     "InitLocalization::PitchAndRollFromIMU (use IMU to estimate pitch/roll at startup, assumes sensor stationary). "
-                    "If empty (default), the pipeline YAML fallback is used (FixedPose) and `gnss_mode:=relocalize` may switch it to FromStateEstimator.")
+                    "If empty (default), the pipeline YAML fallback is used (FixedPose), `gnss_mode:=live_georef` may switch it to PitchAndRollFromIMU, "
+                    "and `gnss_mode:=relocalize` to FromStateEstimator.")
 
     def _apply_initial_localization_method(context, *args, **kwargs):
         v = LaunchConfiguration(
@@ -660,7 +691,8 @@ def generate_launch_description():
         "adaptive_decimation", default_value="False",
         description="Skip LiDAR scans while the platform moves little, and process every scan "
                     "when it turns, moves fast, or registration gets marginal. Needs an IMU and "
-                    "gyro_rotation_prior:=True: without them, every scan is processed.")
+                    "the gyroscope rotation prior, on in the default pipeline: without them, every "
+                    "scan is processed.")
     adaptive_decimation_env_var = SetEnvironmentVariable(
         name='MOLA_ADAPTIVE_DECIMATION', value=LaunchConfiguration('adaptive_decimation'))
 
@@ -669,7 +701,7 @@ def generate_launch_description():
         description="ICP rotation prior from the gyroscope (True/False). Helps where the scene "
                     "leaves a rotation unconstrained, but a gyroscope bias that no module "
                     "removes pulls the heading. Empty (default): MOLA_GYRO_ROTATION_PRIOR from "
-                    "the environment, else off.")
+                    "the environment, else what the pipeline sets (on in the default one).")
 
     def _apply_gyro_rotation_prior(context, *args, **kwargs):
         v = LaunchConfiguration('gyro_rotation_prior').perform(context).strip()

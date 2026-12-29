@@ -23,12 +23,14 @@
 #include <mola_lidar_odometry/LidarOdometry.h>
 
 // MOLA:
+#include <mola_relocalization/relocalization.h>
 #include <mola_yaml/yaml_helpers.h>
 
 // MP2P_ICP:
 #include <mp2p_icp/IcpPrepareCapable.h>
 #include <mp2p_icp/Results.h>
 #include <mp2p_icp/icp_pipeline_from_yaml.h>
+#include <mp2p_icp_filters/FilterMerge.h>
 
 // MRPT:
 #include <mrpt/core/get_env.h>
@@ -104,11 +106,15 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
     // left in the environment would otherwise have no effect and no feedback.
     // A custom pipeline may still read them, hence a warning only.
     {
-      const std::array<std::pair<const char *, const char *>, 2> retiredVars = {{
+      const std::array<std::pair<const char *, const char *>, 4> retiredVars = {{
         {"MOLA_CLOUD_DECIMATION_VOXEL_SIZE",
          "use MOLA_CLOUD_DECIMATION_VOXEL_SIZE_MAP and MOLA_CLOUD_DECIMATION_VOXEL_SIZE_ICP"},
         {"MOLA_LO_ROBUST_KERNEL_PARAM",
          "use MOLA_LO_ROBUST_KERNEL_SCALE, which is the square root of the old value"},
+        {"MOLA_MAP_MODE",
+         "set MOLA_ODOMETRY_PIPELINE_YAML to lidar3d-gicp.yaml for the point map alone"},
+        {"MOLA_ICP_POINTS",
+         "use MOLA_CLOUD_DECIMATION_VOXEL_SIZE_ICP and MOLA_DECIMATE_METHOD_ICP"},
       }};
       for (const auto & [name, hint] : retiredVars) {
         if (!mrpt::get_env<std::string>(name, "").empty()) {
@@ -168,22 +174,36 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
 
     ASSERT_(!state_.obs2map_merge.empty());
 
-    // Optional: a second insertion pipeline between keyframes, with its own
+    // Optional: more insertion pipelines between keyframes, each with its own
     // distance policy:
-    state_.obs2map_merge_between_keyframes.clear();
-    if (
-      c.has("insert_observation_between_keyframes") &&
-      !c["insert_observation_between_keyframes"].isNullNode()) {
-      ASSERT_(c["insert_observation_between_keyframes"].isSequence());
+    auto & between = state_.obs2map_merge_between_keyframes;
+    between.clear();
+    for (const auto & key :
+         Parameters::MapUpdateOptions::numberedKeys(c, "insert_observation_between_keyframes")) {
+      // Its policy: `between_keyframes`, `between_keyframes_2`...
+      const std::string policy = key.substr(std::string("insert_observation_").size());
+      ASSERT_(c[key].isSequence());
       ASSERTMSG_(
-        cfg.has("local_map_updates") && cfg["local_map_updates"].has("between_keyframes") &&
-          !cfg["local_map_updates"]["between_keyframes"].isNullNode(),
-        "`insert_observation_between_keyframes` needs "
-        "`params.local_map_updates.between_keyframes`");
-      state_.obs2map_merge_between_keyframes = mp2p_icp_filters::filter_pipeline_from_yaml(
-        c["insert_observation_between_keyframes"], this->getMinLoggingLevel());
-      mp2p_icp::AttachToParameterSource(
-        state_.obs2map_merge_between_keyframes, state_.parameter_source);
+        cfg.has("local_map_updates") && cfg["local_map_updates"].has(policy) &&
+          !cfg["local_map_updates"][policy].isNullNode(),
+        "`" + key + "` needs `params.local_map_updates." + policy + "`");
+#if !defined(MP2P_ICP_HAS_MERGE_MIN_DISTANCE)
+      // FilterMerge would ignore that parameter, and insert the scans whole:
+      const auto filters = c[key].asSequence();
+      if (std::any_of(filters.begin(), filters.end(), [](const auto & f) {
+            const mrpt::containers::yaml filter(f);
+            return filter["params"].has("min_distance_to_target");
+          })) {
+        MRPT_LOG_WARN_STREAM(
+          "`" << key << "` is not used: it needs a newer mp2p_icp, whose FilterMerge has "
+              << "`min_distance_to_target`");
+        between.emplace_back();
+        continue;
+      }
+#endif
+      between.push_back(
+        mp2p_icp_filters::filter_pipeline_from_yaml(c[key], this->getMinLoggingLevel()));
+      mp2p_icp::AttachToParameterSource(between.back(), state_.parameter_source);
     }
 
     // Deskew for visualization in fallback mode (see gicp.yaml comments)
@@ -258,6 +278,9 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
 
     YAML_LOAD_OPT(params_, min_time_between_scans, double);
     YAML_LOAD_REQ(params_, min_icp_goodness, double);
+    YAML_LOAD_OPT(params_, min_icp_goodness_at_start, double);
+    YAML_LOAD_OPT(params_, max_icp_iterations_without_motion_model, uint32_t);
+    YAML_LOAD_OPT(params_, only_first_matcher_without_motion_model, bool);
     YAML_LOAD_OPT(params_, icp_prior_weight, double);
     YAML_LOAD_OPT(params_, max_registration_mahalanobis, double);
     // Accept the deprecated *_sensor_* keys as fallbacks before reading the new
@@ -273,8 +296,14 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
     YAML_LOAD_OPT(params_, observation_radius_quantile_max_samples, uint32_t);
     ASSERT_GT_(params_.observation_radius_quantile, 0.0);
     ASSERT_LE_(params_.observation_radius_quantile, 1.0);
+    YAML_LOAD_OPT(params_, observation_radius_outlier_ratio, double);
+    ASSERT_GE_(params_.observation_radius_outlier_ratio, 0.0);
+    YAML_LOAD_OPT(params_, observation_radius_layer, std::string);
     if (cfg.has("sparse_scan_refilter")) {
       params_.sparse_scan_refilter.initialize(cfg["sparse_scan_refilter"]);
+    }
+    if (cfg.has("ray_correction")) {
+      params_.ray_correction.initialize(cfg["ray_correction"]);
     }
     YAML_LOAD_OPT(params_, start_active, bool);
 
@@ -456,12 +485,31 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
     if (c.has("icp_settings_without_vel")) {
       load_icp_set_of_params(params_.icp[AlignKind::NoMotionModel], c["icp_settings_without_vel"]);
     } else {
-      // Default: use the regular ICP settings:
-      params_.icp[AlignKind::NoMotionModel] = params_.icp[AlignKind::RegularOdometry];
+      // Default: use the regular ICP settings, maybe with more iterations and
+      // without the secondary matchers:
+      auto & icpCase = params_.icp[AlignKind::NoMotionModel];
+      icpCase = params_.icp[AlignKind::RegularOdometry];
+      if (params_.only_first_matcher_without_motion_model) {
+        load_icp_set_of_params(icpCase, c["icp_settings_with_vel"]);
+        auto & matchers = icpCase.icp->matchers();
+        for (size_t i = 1; i < matchers.size(); i++) {
+          matchers[i]->enabled = false;
+        }
+      }
+      icpCase.icp_parameters.maxIterations = std::max(
+        icpCase.icp_parameters.maxIterations, params_.max_icp_iterations_without_motion_model);
     }
 
-    // Own ICP pipeline instance for the initial pose global search:
-    if (params_.initial_localization.global_search.enabled) {
+#if !defined(MOLA_RELOCALIZATION_HAS_SCAN_SEARCH)
+    ASSERTMSG_(
+      !params_.initial_localization.global_search.after_gap,
+      "initial_localization.global_search.after_gap needs a newer version of mola_relocalization");
+#endif
+
+    // Own ICP pipeline instances for the global searches of the pose:
+    if (
+      params_.initial_localization.global_search.enabled ||
+      params_.initial_localization.global_search.after_gap) {
       const auto & icpCfg = c.has("icp_settings_without_vel") ? c["icp_settings_without_vel"]
                                                               : c["icp_settings_with_vel"];
       const auto [icp, icpParams] = mp2p_icp::icp_pipeline_from_yaml(icpCfg);
@@ -660,6 +708,8 @@ void LidarOdometry::initialize_frontend(const Yaml & c)
     ASSERT_(state_.navstate_fuse);
     MRPT_LOG_DEBUG("Attached to the state estimation module");
   }
+
+  initRayCorrection();
 
   // Optional: a central-map backend (e.g. mola_mapper_3d) accepting
   // keyframe-insertion requests. Unlike navstate_fuse, this is NOT required:

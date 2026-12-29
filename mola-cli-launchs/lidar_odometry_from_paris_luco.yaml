@@ -34,7 +34,7 @@ modules:
     params:
       base_dir: ${PARIS_LUCO_BASE_DIR}
       sequence: "00" # There is only one sequence in this dataset
-      time_warp_scale: 1.0
+      time_warp_scale: ${MOLA_TIME_WARP|1.0}
       start_paused: ${MOLA_DATASET_START_PAUSED|false}
 
   - name: lidar_odom
@@ -43,7 +43,7 @@ modules:
     raw_data_source: "dataset_input"
     # This includes here a whole block "params: (...)"
     # with the LIDAR-Odometry pipeline configuration:
-    params: "${MOLA_ODOMETRY_PIPELINE_YAML|../pipelines/lidar3d-default.yaml}"
+    params: "${MOLA_ODOMETRY_PIPELINE_YAML|../pipelines/lidar3d-gicp.yaml}"
 
   - name: state_estimation
     type: "${MOLA_STATE_ESTIMATOR|mola::state_estimation_simple::StateEstimationSimple}"
