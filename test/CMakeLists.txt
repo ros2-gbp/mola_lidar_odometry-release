@@ -6,6 +6,25 @@ target_link_libraries(test_icp_prior mola::mola_lidar_odometry)
 ament_add_gtest(test_prior_innovation test_prior_innovation.cpp)
 target_link_libraries(test_prior_innovation mola::mola_lidar_odometry)
 
+ament_add_gtest(test_ray_correction test_ray_correction.cpp)
+target_link_libraries(test_ray_correction mola::mola_lidar_odometry mrpt::mrpt_maps)
+
+# Without optimization (e.g. to measure the coverage) it takes most of an hour, so only
+# some of its cases are run by default:
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  set(RAY_ERROR_ESTIMATOR_ENV ENV
+    GTEST_FILTER=*.NearRangeError:*.NothingIsReadWithoutGround:*.AnErrorThatIsNotThereIsDropped)
+endif()
+ament_add_gtest(test_ray_error_estimator test_ray_error_estimator.cpp TIMEOUT 1200
+  ${RAY_ERROR_ESTIMATOR_ENV})
+target_link_libraries(test_ray_error_estimator mola::mola_lidar_odometry mrpt::mrpt_maps)
+
+ament_add_gtest(test_ray_correction_sizer test_ray_correction_sizer.cpp TIMEOUT 300)
+target_link_libraries(test_ray_correction_sizer mola::mola_lidar_odometry)
+
+ament_add_gtest(test_gyro_clock_check test_gyro_clock_check.cpp)
+target_link_libraries(test_gyro_clock_check mola::mola_lidar_odometry)
+
 ament_add_gtest(test_gravity_leveler test_gravity_leveler.cpp)
 target_link_libraries(test_gravity_leveler mola::mola_lidar_odometry)
 
@@ -58,6 +77,14 @@ ament_add_test(test_launch_global_search_motion
   GENERATE_RESULT_FOR_RETURN_CODE_ZERO
 )
 
+# ... and of how to start with live geo-referencing:
+ament_add_test(test_launch_live_georef_start
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_launch_live_georef_start.py
+    ${mola_lidar_odometry_SOURCE_DIR}/ros2-launchs/ros2-lidar-odometry.launch.py
+  TIMEOUT 60
+  GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+)
+
 # The dataset-profile library's choice of state estimator class:
 ament_add_test(test_dataset_profile_estimator
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_dataset_profile_estimator.sh
@@ -70,6 +97,14 @@ ament_add_test(test_dataset_profile_pipeline
   COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_dataset_profile_pipeline.sh
     ${mola_lidar_odometry_SOURCE_DIR}/scripts/lib/dataset-profile.sh
   GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+  TIMEOUT 240
+)
+
+# ... and the GUI wrappers' defaults for mola-cli's offline replay mode:
+ament_add_test(test_dataset_profile_offline_replay
+  COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/test_dataset_profile_offline_replay.sh
+    ${mola_lidar_odometry_SOURCE_DIR}/scripts/lib/dataset-profile.sh
+  GENERATE_RESULT_FOR_RETURN_CODE_ZERO
 )
 
 # -----------------------------------------------------------------------
@@ -80,17 +115,43 @@ find_package(mola_metric_maps)
 find_package(mola_input_rosbag2)
 find_package(mola_state_estimation_simple)
 
+# The default pipeline needs mola::VoxelStatsMap. With an older mola, the tests
+# run the pipeline of the point map alone.
+set(DEFAULT_PIPELINE_YAML ${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-default.yaml)
+if(mola_metric_maps_FOUND AND mola_metric_maps_VERSION VERSION_LESS 3.8.0)
+  set(DEFAULT_PIPELINE_YAML ${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-gicp.yaml)
+  # The tests that start a launch file, which has its own default:
+  set(LAUNCH_PIPELINE_ENV MOLA_ODOMETRY_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML})
+endif()
+
+# The re-level of the dual-layer local map, whose cell layer is a
+# mola::VoxelStatsMap (the test is compiled out without it):
+if(mola_metric_maps_FOUND)
+  target_link_libraries(test_map_frame_relevel mola::mola_metric_maps)
+endif()
+
 # Test: relocalization requests. Reads no dataset, so it is gated only on what
 # it does need: the metric maps the LO pipeline instantiates, and a state
 # estimator for LO to attach to.
 # ------------------------------------------------------------------------------
 if(mola_metric_maps_FOUND AND mola_state_estimation_simple_FOUND)
   ament_add_gtest(test_relocalization_request test_relocalization_request.cpp
-    ENV LO_PIPELINE_YAML=${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-default.yaml
+    ENV LO_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML}
     ENV LO_STATE_ESTIM_YAML=${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml
     ENV MOLA_PROFILER=false
   )
   target_link_libraries(test_relocalization_request
+    mola::mola_state_estimation_simple
+    mola::mola_lidar_odometry
+  )
+
+  ament_add_gtest(test_start_level_from_imu test_start_level_from_imu.cpp
+    ENV LO_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML}
+    ENV LO_STATE_ESTIM_YAML=${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml
+    ENV MOLA_PROFILER=false
+  )
+  target_link_libraries(test_start_level_from_imu
+    mrpt::mrpt_obs
     mola::mola_state_estimation_simple
     mola::mola_lidar_odometry
   )
@@ -101,7 +162,7 @@ endif()
 # ------------------------------------------------------------------------------
 if(mola_metric_maps_FOUND AND mola_state_estimation_simple_FOUND)
   ament_add_gtest(test_module_lifetime test_module_lifetime.cpp
-    ENV LO_PIPELINE_YAML=${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-default.yaml
+    ENV LO_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML}
     ENV LO_STATE_ESTIM_YAML=${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml
     ENV MOLA_PROFILER=false
   )
@@ -117,7 +178,7 @@ endif()
 if(mola_metric_maps_FOUND AND mola_state_estimation_simple_FOUND)
   ament_add_gtest(test_robustness test_robustness.cpp
     TIMEOUT 600
-    ENV LO_PIPELINE_YAML=${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-default.yaml
+    ENV LO_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML}
     ENV LO_STATE_ESTIM_YAML=${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml
     ENV MOLA_PROFILER=false
   )
@@ -128,20 +189,64 @@ if(mola_metric_maps_FOUND AND mola_state_estimation_simple_FOUND)
   )
 endif()
 
+# Test: which scans each layer of the dual map takes, on synthetic data.
+# ------------------------------------------------------------------------------
+if(mola_metric_maps_FOUND AND mola_state_estimation_simple_FOUND AND
+   NOT mola_metric_maps_VERSION VERSION_LESS 3.8.0)
+  ament_add_gtest(test_between_keyframes test_between_keyframes.cpp
+    TIMEOUT 600
+    ENV LO_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML}
+    ENV LO_STATE_ESTIM_YAML=${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml
+    ENV MOLA_PROFILER=false
+  )
+  target_link_libraries(test_between_keyframes
+    mrpt::mrpt_obs
+    mola::mola_state_estimation_simple
+    mola::mola_lidar_odometry
+  )
+endif()
+
 # Test: the local map rebuilt from the keyframes of a central map after one of
 # its corrections, on synthetic data generated on the fly: no dataset needed.
 # ------------------------------------------------------------------------------
 if(mola_metric_maps_FOUND AND mola_state_estimation_simple_FOUND)
-  ament_add_gtest(test_local_map_rebuild test_local_map_rebuild.cpp
+  # With the default pipeline, and with the map of points alone, whose layers can
+  # change their frame of reference:
+  foreach(suffix "" _points)
+    set(TARGET_NAME test_local_map_rebuild${suffix})
+    set(PIPELINE ${DEFAULT_PIPELINE_YAML})
+    if(suffix)
+      set(PIPELINE ${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-gicp.yaml)
+    endif()
+    ament_add_gtest(${TARGET_NAME} test_local_map_rebuild.cpp
+      TIMEOUT 600
+      ENV LO_PIPELINE_YAML=${PIPELINE}
+      ENV LO_STATE_ESTIM_YAML=${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml
+      ENV MOLA_PROFILER=false
+    )
+    target_link_libraries(${TARGET_NAME}
+      mrpt::mrpt_obs
+      mola::mola_state_estimation_simple
+      mola::mola_lidar_odometry
+    )
+  endforeach()
+endif()
+
+# Test: recovery after a gap in the scans, on synthetic data generated on the
+# fly: no dataset needed.
+# ------------------------------------------------------------------------------
+if(mola_metric_maps_FOUND AND mola_state_estimation_simple_FOUND)
+  ament_add_gtest(test_search_after_gap test_search_after_gap.cpp
     TIMEOUT 600
-    ENV LO_PIPELINE_YAML=${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-default.yaml
+    ENV LO_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML}
     ENV LO_STATE_ESTIM_YAML=${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml
     ENV MOLA_PROFILER=false
   )
-  target_link_libraries(test_local_map_rebuild
+  target_link_libraries(test_search_after_gap
     mrpt::mrpt_obs
     mola::mola_state_estimation_simple
     mola::mola_lidar_odometry
+    mola::mola_relocalization
   )
 endif()
 
@@ -163,7 +268,7 @@ if(mola_metric_maps_FOUND AND mola_state_estimation_simple_FOUND AND
     NO_DEFAULT_PATH)
   ament_add_gtest(test_initial_global_search test_initial_global_search.cpp
     TIMEOUT 900
-    ENV LO_PIPELINE_YAML=${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-default.yaml
+    ENV LO_PIPELINE_YAML=${DEFAULT_PIPELINE_YAML}
     ENV LO_STATE_ESTIM_SIMPLE_YAML=${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml
     ENV LO_STATE_ESTIM_SMOOTHER_YAML=${SMOOTHER_PARAMS_YAML}
     ENV MOLA_PROFILER=false
@@ -197,7 +302,6 @@ endif()
 #message(STATUS "mola_test_datasets : ${mola_test_datasets_DIR}")
 #message(STATUS "mola_metric_maps   : ${mola_metric_maps_DIR}")
 
-set(DEFAULT_PIPELINE_YAML ${mola_lidar_odometry_SOURCE_DIR}/pipelines/lidar3d-default.yaml)
 set(DEFAULT_STATE_ESTIMATOR_YAML ${mola_lidar_odometry_SOURCE_DIR}/state-estimator-params/state-estimation-simple.yaml)
 
 # Test: from rawlog file, using KITTI fragment
@@ -314,6 +418,7 @@ function(mola_lo_add_cli_test NAME LAUNCH REFERENCE)
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO
     # The module under test, found before any other installed copy of it:
     ENV MOLA_MODULES_LIB_PATH=$<TARGET_FILE_DIR:mola_lidar_odometry>
+      ${LAUNCH_PIPELINE_ENV}
       ${ARG_ENV}
   )
 endfunction()
@@ -349,6 +454,7 @@ if(launch_testing_ament_cmake_FOUND AND EXISTS ${RSLIDAR_DATASET_FILE})
   add_launch_test(test_ros2_local_map_publishing.py
     TARGET test_ros2_local_map_publishing
     TIMEOUT 400
+    ENV ${LAUNCH_PIPELINE_ENV}
     ARGS "rosbag:=${RSLIDAR_DATASET_FILE}"
   )
 endif()

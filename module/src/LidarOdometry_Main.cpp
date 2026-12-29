@@ -146,6 +146,18 @@ void LidarOdometry::shutdownCleanup()
         state_.registration_icp_rejected, pctRejected);
     }
 
+    logRayCorrectionTotals();
+
+    if (const auto & check = state_.gyro_clock_check; check.has_value()) {
+      const auto verdict = check->verdict();
+      const char * text = verdict == GyroClockCheck::Verdict::SharedClock  ? "shared"
+                          : verdict == GyroClockCheck::Verdict::WrongClock ? "wrong"
+                                                                           : "undecided";
+      MRPT_LOG_INFO_FMT(
+        "Run totals: gyro_clock=%s gyro_clock_delay=%+.3f s evidence=%.1f", text,
+        check->best_delay(), check->evidence());
+    }
+
 #if defined(MOLA_LO_HAS_IMU_BIAS_SOURCE)
     {
       auto lckImu = mrpt::lockHelper(imu_state_mtx_);
@@ -173,10 +185,23 @@ void LidarOdometry::shutdownCleanup()
         state_.motion_model_implausible, state_.stall_recoveries);
     }
 
+    if (state_.registration_gyro_rejected > 0) {
+      MRPT_LOG_WARN_FMT(
+        "Run totals: refused_by_gyroscope=%zu (registrations that turn more than its readings)",
+        state_.registration_gyro_rejected);
+    }
+
     if (state_.sparse_scan_refilters > 0) {
       MRPT_LOG_WARN_FMT(
         "Run totals: sparse_scan_refilters=%zu (scans filtered again with their own radius)",
         state_.sparse_scan_refilters);
+    }
+
+    if (state_.scans_without_deskew > 0) {
+      MRPT_LOG_WARN_FMT(
+        "Run totals: scans_without_deskew=%zu (the IMU de-skew method could not reconstruct the "
+        "motion)",
+        state_.scans_without_deskew);
     }
 
     if (const auto nInvalid = invalid_input_count_.load(); nInvalid > 0) {
@@ -386,6 +411,10 @@ void LidarOdometry::flushPendingLidarScans(const std::function<void()> & onEachS
 }
 
 bool LidarOdometry::isBusy() const { return lidar_tasks_alive_.load() != 0; }
+
+#if defined(MOLA_LO_HAS_OFFLINE_REPLAY)
+void LidarOdometry::onEndOfInput() { flushPendingLidarScans(); }
+#endif
 
 bool LidarOdometry::isActive() const
 {

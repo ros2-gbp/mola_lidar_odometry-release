@@ -26,6 +26,7 @@ icp_settings_with_vel:
     covariance:
       method: ${MOLA_ICP_COVARIANCE_METHOD|Censi3D}
       defaultPointSigma: ${MOLA_ICP_COV_DEFAULT_POINT_SIGMA|0.01} # [m]
+      max_pair_sigma: ${MOLA_ICP_COV_MAX_PAIR_SIGMA|0} # [m] upper bound per pairing (0: none)
       floor_sigma_xyz: ${MOLA_ICP_COV_FLOOR_XYZ|0.001} # [m]
       floor_sigma_angles_deg: ${MOLA_ICP_COV_FLOOR_ANGLES_DEG|0.1} # [deg]
 
@@ -44,6 +45,10 @@ icp_settings_with_vel:
         # Each pairing also weighs N_ref / N_pairs, so the block's total weight
         # does not depend on how many pairings the scan side produces (0: off):
         pairs_reference_count: ${MOLA_CELLS_PAIRS_REF|3000}
+        # Cells fed by fewer scan lines than this define no surface normal: they are
+        # paired as Gaussians, without information along the elevation (0: off):
+        thin_cell_rings: ${MOLA_CELLS_THIN_RINGS|0}
+        thin_cell_elevation_sigma_deg: ${MOLA_CELLS_THIN_ELEVATION_SIGMA_DEG|10.0}
 
   solvers:
     - class: mp2p_icp::Solver_GaussNewton
