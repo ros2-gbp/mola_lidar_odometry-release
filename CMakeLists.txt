@@ -64,7 +64,9 @@ find_package(mola_relocalization REQUIRED)
 # define lib:
 set(LIB_SRCS
   module/src/AdaptiveDecimation.cpp
+  module/src/BendMeter.cpp
   module/src/GravityLeveler.cpp
+  module/src/GyroClockCheck.cpp
   module/src/IcpPrior.cpp
   module/src/InitialLevelCheck.cpp
   module/src/KeyframeAttachments.cpp
@@ -73,6 +75,10 @@ set(LIB_SRCS
   module/src/MapFrameRelevel.cpp
   module/src/PointTimeOutlierFilter.cpp
   module/src/PriorInnovation.cpp
+  module/src/RayCorrection.cpp
+  module/src/RayCorrectionSizer.cpp
+  module/src/RayCorrectionTracker.cpp
+  module/src/RayErrorEstimator.cpp
   module/src/SimplemapLeveling.cpp
   module/src/WallUpReader.cpp
   module/src/LidarOdometry_Relocalization.cpp
@@ -82,18 +88,22 @@ set(LIB_SRCS
   module/src/LidarOdometry_LearnedCovariance.cpp
   module/src/LidarOdometry_AdaptiveVariables.cpp
   module/src/LidarOdometry_LocalMapRebuild.cpp
+  module/src/LidarOdometry_RayCorrection.cpp
   module/src/LidarOdometry_MapServer.cpp
   module/src/LidarOdometry_GUI.cpp
   module/src/LidarOdometry_SensorCallbacks.cpp
   module/src/LidarOdometry_Publish.cpp
   module/src/LidarOdometry_InitialLocalization.cpp
+  module/src/LidarOdometry_SearchAfterGap.cpp
   # Last:
   module/src/register.cpp
 )
 
 set(LIB_PUBLIC_HDRS
   module/include/mola_lidar_odometry/AdaptiveDecimation.h
+  module/include/mola_lidar_odometry/BendMeter.h
   module/include/mola_lidar_odometry/GravityLeveler.h
+  module/include/mola_lidar_odometry/GyroClockCheck.h
   module/include/mola_lidar_odometry/IcpPrior.h
   module/include/mola_lidar_odometry/InitialLevelCheck.h
   module/include/mola_lidar_odometry/KeyframeAttachments.h
@@ -101,6 +111,10 @@ set(LIB_PUBLIC_HDRS
   module/include/mola_lidar_odometry/MapFrameRelevel.h
   module/include/mola_lidar_odometry/PointTimeOutlierFilter.h
   module/include/mola_lidar_odometry/PriorInnovation.h
+  module/include/mola_lidar_odometry/RayCorrection.h
+  module/include/mola_lidar_odometry/RayCorrectionSizer.h
+  module/include/mola_lidar_odometry/RayCorrectionTracker.h
+  module/include/mola_lidar_odometry/RayErrorEstimator.h
   module/include/mola_lidar_odometry/PoseHistory.h
   module/include/mola_lidar_odometry/SimplemapLeveling.h
   module/include/mola_lidar_odometry/WallUpReader.h
@@ -123,6 +137,8 @@ mola_add_library(
   CMAKE_DEPENDENCIES
     mola_kernel
     mola_yaml
+    mola_pose_list
+    mola_imu_preintegration
     mp2p_icp
     mp2p_icp_filters
     mrpt_maps
