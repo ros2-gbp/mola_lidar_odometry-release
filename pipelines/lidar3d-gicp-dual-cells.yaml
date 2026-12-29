@@ -12,26 +12,56 @@
 # pairing carries 10-20x the information of a GICP one, whose covariances are a
 # shape (unit in-plane variance), not meters: the cell block's share is set with
 # MOLA_CELLS_WEIGHT (1/16, 1/4 and 1 make a cell pair worth about 1, 4 and 16
-# GICP pairs).
+# GICP pairs), and MOLA_CELLS_GAUSSIAN_WEIGHT scales the cells without a plane.
+#
+# This is lidar3d-default.yaml. The point map alone is lidar3d-gicp.yaml.
 #
 # Two choices are blocks, selected with environment variables:
 #
-#   MOLA_CELLS_FEED       keyframes (default): the cell layer gets the point map's
-#                         keyframes; between: also every 0.2 m / 2 deg between
-#                         them (MOLA_CELLS_MIN_XYZ_BETWEEN_UPDATES,
+#   MOLA_CELLS_FEED       between: the cell layer gets the point map's keyframes,
+#                         and a scan every 0.5 m / 10 deg between them
+#                         (MOLA_CELLS_MIN_XYZ_BETWEEN_UPDATES,
 #                         MOLA_CELLS_MIN_ROT_BETWEEN_UPDATES), since a cell update
-#                         is cheap.
-#   MOLA_CELLS_SCAN_SIDE  points (default): the decimated scan points; point_covs:
-#                         the same points with their 2 m k-NN covariances;
-#                         keypoints: a layer of its own, one point per 1 m voxel,
-#                         the one closest to the voxel average
-#                         (MOLA_CELLS_KEYPOINT_VOXEL).
+#                         is cheap; points (default): the same and, with scans
+#                         de-skewed by an IMU, from every scan between keyframes
+#                         the point map takes the points without any point of it
+#                         closer than MOLA_POINTS_MIN_DISTANCE_TO_MAP (0.11 m);
+#                         keyframes: only the keyframes.
+#   MOLA_CELLS_SCAN_SIDE  keypoints (default): a layer of its own, one point per
+#                         1 m voxel, the one closest to the voxel average
+#                         (MOLA_CELLS_KEYPOINT_VOXEL), and the cells are fed from
+#                         its 0.25 m layer; points: the decimated scan points;
+#                         point_covs: the same points with their 2 m k-NN
+#                         covariances.
 # =====================================================================================
 
 $import:
   - lidar3d-gicp.yaml
-  - blocks/cells-dual-feed-${MOLA_CELLS_FEED|keyframes}.yaml
-  - blocks/cells-dual-scan-${MOLA_CELLS_SCAN_SIDE|points}.yaml
+  - blocks/cells-dual-map-input.yaml
+  - blocks/cells-dual-feed-${MOLA_CELLS_FEED|points}.yaml
+  - blocks/cells-dual-scan-${MOLA_CELLS_SCAN_SIDE|keypoints}.yaml
+
+# Defaults that differ from those of lidar3d-gicp.yaml. Environment variables win.
+$define:
+  # A scan in a new place overlaps little with the map, and if it is not accepted
+  # the map never grows there:
+  MOLA_MINIMUM_ICP_QUALITY: 0.25
+  # At the start there is no such reason, and all the map depends on it:
+  MOLA_MINIMUM_ICP_QUALITY_AT_START: 0.55
+  # The first guess is far away after a hole in the recording:
+  MOLA_MAX_ICP_ITERATIONS_NO_MOTION_MODEL: 50
+  # And farther than the size of a cell:
+  MOLA_ONLY_FIRST_MATCHER_NO_MOTION_MODEL: true
+  MOLA_GYRO_ROTATION_PRIOR: true
+  MOLA_OBSERVATION_RADIUS_OUTLIER_RATIO: 10
+  # That of the point map alone. The layers for the cells are denser:
+  MOLA_OBSERVATION_RADIUS_LAYER: decimated_for_icp
+  # In a long tunnel, only the farthest points tell the advance:
+  MOLA_MAXIMUM_RANGE_FILTER: "1.6*ESTIMATED_OBSERVATION_RADIUS"
+  # The points already show the map, and copying the cells to draw them takes long:
+  MOLA_GUI_LOCAL_MAP_HIDDEN_LAYERS: "${MOLA_CELLS_LAYER_NAME|cells}"
+  # A plane cell says nothing along its plane. The value is that of a GICP pairing:
+  MOLA_ICP_COV_MAX_PAIR_SIGMA: 1.4142
 
 params:
   pipeline_name: "GICP over a point map AND a map of surface statistics" # For display/debug only
@@ -58,6 +88,10 @@ localmap_generator:
             max_scans_per_cell: ${MOLA_CELLS_MAX_SCANS_PER_CELL|0}
             remove_cells_farther_than: "$f{if((${MOLA_CELLS_MAP_EXTENT|-1e9}) > -1e9, (${MOLA_CELLS_MAP_EXTENT|-1e9}), max(${MOLA_INCREMENTAL_MAP_MIN_SIZE|200.0}, 1.0*ESTIMATED_OBSERVATION_RADIUS))}" # [m] same default as the point map
             max_cells: ${MOLA_CELLS_MAX_CELLS|5000000}
+            # Cells fed by fewer than MOLA_CELLS_LOW_SUPPORT_MIN_RINGS scan lines hold a
+            # line, which defines no surface normal: none (default) or drop.
+            low_support_policy: ${MOLA_CELLS_LOW_SUPPORT|none}
+            low_support_min_rings: ${MOLA_CELLS_LOW_SUPPORT_MIN_RINGS|2}
           likelihoodOpts: ~
           renderOpts:
             point_size: ${MOLA_CELLS_POINT_SIZE|3.0}

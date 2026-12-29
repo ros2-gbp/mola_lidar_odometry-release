@@ -36,7 +36,12 @@ A profile invokes nothing.
 
 Three kinds of consumer share it, so none of them restates a dataset:
 
-- `mola-lo-gui-<name>`: online replay via `mola-cli` + a launch YAML.
+- `mola-lo-gui-<name>`: online replay via `mola-cli` + a launch YAML. Extra
+  flags go to `mola-cli`; with `--offline-replay` (or `MOLA_OFFLINE_REPLAY`),
+  `mola_lo_exec_gui` also defaults `MOLA_ASYNC_BACKEND`, `MOLA_DROP_STALE_SCANS`
+  and `MOLA_INCREMENTAL_MAP_ASYNC_REBUILD` to false and reads rawlogs whole, so
+  the trajectory is the one of `mola-lo-cli-<name>` for entries with one
+  observation each (`test/test_dataset_profile_offline_replay.sh`).
 - `mola-lo-cli-<name>`: offline batch via `mola-lidar-odometry-cli`.
 - Out-of-tree harnesses (`eval/cli_*.sh`, the CI regression job) source
   `lib/dataset-profile.sh` and call `mola_lo_load_profile` directly.
@@ -127,6 +132,10 @@ stated explicitly in the docs as "not available":
 
 Check: `grep -rn MOLA_NEW_VAR` over both repos must hit every place above.
 
+`docs/mola_lo_pipelines.rst` opens with a hand-kept "Essential parameters" table that
+restates the defaults of a few variables: renaming one of them, or changing its default
+(also in the ROS 2 launch file), updates that table too.
+
 ### Per-dataset notes
 
 - **kitti** selects `pipelines/lidar3d-icp.yaml` over the cov-to-cov default:
@@ -177,8 +186,7 @@ Check: `grep -rn MOLA_NEW_VAR` over both repos must hit every place above.
   KTH/TUHH hand-held (OS1-64 + VN200). base_link is the LiDAR (`os_sensor`); the IMU pose is the
   dataset's T_lidar_imu. `MOLA_LIDAR_TIME_OFFSET=-0.1` (clouds stamped at the end of the sweep).
   The VectorNav orientation output is z-down: neither used for leveling nor fused
-  (`MOLA_IMU_ATTITUDE_SIGMA=0`). Dual-cells map by default (`MOLA_MAP_MODE=default` for the point
-  map).
+  (`MOLA_IMU_ATTITUDE_SIGMA=0`).
 - **vbr** (Vision Benchmark in Rome) takes a sequence directory (preferring a
   merged `*_lio.bag`, else the upstream `<seq>_NN.bag` chunks) or bag files.
   No `/tf` in the bags: every pose is fixed from `vbr_calib.yaml`, identical
@@ -228,7 +236,7 @@ Check: `grep -rn MOLA_NEW_VAR` over both repos must hit every place above.
   (`OUSTER_VARIANT=rev8`) adds measured real-time LIO defaults for Rev8
   4096-column sensors, chiefly `OUSTER_DECIMATE_COLUMNS=4` (decimation at the
   source, before the per-point conversion), the `mola::IncrementalPointCloud`
-  local map, `MOLA_MINIMUM_ICP_QUALITY=0.3` (ICP quality is scan-to-map
+  local map, `OUSTER_IMU_DELAY=0.0065` (gyroscope late with respect to the points), `MOLA_MINIMUM_ICP_QUALITY=0.2`, `MOLA_CELLS_FEED=keyframes` (ICP quality is scan-to-map
   overlap, not correctness; narrow FOV), inertial motion prediction
   (`MOLA_NAVSTATE_IMU_PROPAGATION=true`, simple estimator) with
   `MOLA_ICP_PRIOR_WEIGHT=30` (only sensible with that prediction), and GUI coloring by
@@ -298,6 +306,13 @@ the twist variables at t=0 (`MOLA_DESKEW_TWIST_WITH_IMU_METHODS=true` restores
 that for the IMU methods too). If the velocity sample is outside the window
 (previous scan dropped, or a point-time span shorter than half the scan
 period), mp2p_icp falls back to the twist at t=0 with a throttled warning.
+By default the window is sized after the `raw` layer (`time_span_layer`,
+`MOLA_DESKEW_TIME_SPAN_LAYER`; empty, or with mp2p_icp <= 3.4.0: after the input
+layer), not after the points that the range filter leaves: those may span a few
+ms of the sweep, and the window would then miss the attitude sample too, leaving
+the scan without de-skew. Scans left so for lack of samples are counted in the
+run totals (`scans_without_deskew`, only with `MP2P_ICP_HAS_DESKEW_SKIP_COUNT`);
+those without per-point times are not.
 Hence `imu_propagation` is on in the simple estimator's YAML: its
 constant-twist velocity is filtered with a time constant of seconds, too slow
 for de-skew; bridging from it was measured to be worse than applying it at t=0
@@ -334,6 +349,9 @@ metadata" (MOLA docs page `simplemap-keyframe-metadata`), through mp2p_icp's
 (`MP2P_ICP_HAS_KEYFRAME_METADATA`). Other tools add their own keys to the same comment (e.g.
 `place`); every reader and rewriter keeps the keys it does not know. A missing `version` key is
 v1. Changing the layout of an existing key needs a version bump; adding keys does not.
+Vectors and poses are the strings `[x y z]` (`yamlVectorString()`, also for the local map
+`metadata`): MRPT 3.7+ printers quote them, older ones get them pre-quoted. Some maps (MRPT 3.7+
+without the helper) hold `'[x y z]'` inside the string: readers strip the single quotes.
 
 ## Observations attached to simplemap keyframes
 
@@ -455,6 +473,29 @@ worlds and sensor data generated on the fly (skipped unless both
 `MOLA_STATE_ESTIMATION_SMOOTHER_HAS_ORIENTATION_GAUGE` are defined). With an
 empty local map (mapping from scratch) there is nothing to search in, so the
 estimator pose is used directly.
+
+## Search after a gap in the scans
+
+With `initial_localization.global_search.after_gap` (off by default; any
+initial localization method), a scan that comes more than
+`after_gap_min_time` after the last pose and has no usable motion model is
+searched in the local map before its registration (`searchPoseAfterGap()`, in
+`LidarOdometry_SearchAfterGap.cpp`): overlap of the scan with the map over a
+grid of poses (`mola::search_scan_in_map()`), registration from the best
+places and from the likely poses, and refinement and selection as in the
+initial search, with the same ICP instances. The result only replaces the
+initial guess of the regular registration and, if that one is accepted, the
+motion of the state estimator is reset (`resetNavStateMotion()`), so that it
+does not join both sides of the gap. Places that need a large change of speed are penalized,
+and if none fits well the start is that of the same motion as before.
+The attitude over the gap comes from the gyroscope if `gyro_rotation_prior` is
+enabled and its readings go on (so
+with this option they are kept for up to 30 s without scans) and its clock is
+the one of the LiDAR, or does not matter much for that motion, else roll and
+pitch come from the accelerometer and yaw is searched. Partial scans right
+after the gap are skipped, at most three in a row. It needs
+`MOLA_RELOCALIZATION_HAS_SCAN_SEARCH` (refused at initialization otherwise).
+Tested in `test/test_search_after_gap.cpp` on synthetic worlds.
 
 ## State estimator integration
 
@@ -726,9 +767,12 @@ map -> `publishScanResults()`. Profiler section names are unchanged.
 
 Scan k+1 cannot be pre-processed while scan k runs ICP: its dynamic variables
 and de-skew depend on scan k's result. What does overlap is reading the dataset:
-`mola-lidar-odometry-cli` reads (and lazy-loads) up to 16 entries ahead on a
-background thread (`DatasetReadAhead`) while entry i is processed. Reads stay
-sequential and in order, so the results are unchanged.
+`mola-lidar-odometry-cli` replays it with `mola::OfflineReplay` (mola_kernel),
+which reads (and lazy-loads) up to 16 entries ahead on a background thread while
+entry i is processed. Reads stay sequential and in order, so the results are
+unchanged. With older mola_kernel versions (`MOLA_LO_HAS_OFFLINE_REPLAY` unset),
+the CLI and tests keep their own replay loop (`DatasetReadAhead`), with the same
+results.
 
 ## Invalid input is dropped; other exceptions are fatal
 
@@ -835,8 +879,9 @@ the pose freezes for the rest of the run. Two guards, both in
 - `motionModelIsPlausible()`: the change of the predicted speed between scans
   must agree with the IMU (accelerations rotated with the odometry attitude,
   gravity removed), within `motion_model_max_extra_acceleration` times the
-  interval; else the prediction is not used and the estimator is reset. Not
-  checked for 1 s after a start or reset, while the estimator settles.
+  interval; else the prediction is not used and the estimator is reset. The
+  margin is wide (50 m/s^2): with 10, most resets hit an estimator that was only
+  noisy. Not checked for 1 s after a start or reset, while the estimator settles.
 - `motionModelIsTooFast()`: a prediction faster than `motion_model_max_speed`
   (its twist, or its pose since the last pose) is rejected always, settling
   included (a smoother started while moving predicted 3600 m/s within that
@@ -872,30 +917,48 @@ the map frame (centimeters to meters, degrees), so it is one tie-breaking
 residual against thousands of pairings. Where the scene does not constrain a
 rotation (yaw with few distinctive structures in view) ICP slides, and the slide
 enters the local map, which then agrees with the next wrong registrations. With
-`gyro_rotation_prior.enabled` (`pipelines/blocks/acceptance.yaml`, off by
-default; inert without IMU readings), `consumePendingImu()` integrates the bias-corrected gyroscope, in the
+`gyro_rotation_prior.enabled` (`pipelines/blocks/acceptance.yaml`; on in the
+dual map pipeline, the default one, off in the rest; inert without IMU readings), `consumePendingImu()` integrates the bias-corrected gyroscope, in the
 vehicle frame, into `state_.gyro_attitude` (restarted on reading gaps), and
 `applyGyroRotationPrior()` sets the rotation of the ICP initial guess and prior
 to the last registered pose times the gyroscope rotation since then, replacing
 the rotation block of the prior information with `1/sigma^2`, sigma = `sigma_deg`
-+ `sigma_deg_per_s` * interval (uncorrected bias). Translation stays the motion
++ `sigma_deg_per_s` * interval (uncorrected bias). Real sensors have a delay of some ms, under the limit of the clock
+check, which matters when the rate changes (over a degree in an abrupt stop of a drone), but adding it to sigma was
+tried and dropped: 6 ms made four of ten hand-held sequences 1.4 to 1.8 times worse. Translation stays the motion
 model's. Not applied in the post-relocalization window.
 Ground robot, map-less, smoother with gyro-only preintegration: a 100 s yaw slide
 (-71 deg online) went from 27.5 m to 4.1 m max error, heading p90 42 -> 5 deg; a
 run without degeneracy unchanged. Default-on check: Oxford Spires 13 sequences x 3
 starts APE geomean 0.98-0.99 (simple and smoother; it also removed one divergent
 run), GrandTour 10 missions neutral (0.998 / 1.004).
-Back to OFF by default after an A/B on 37 IMU sequences (same build, prior on / off, two start
+It was OFF by default everywhere until the clock check below, after an A/B on 37 IMU sequences (same build, prior on / off, two start
 offsets): hand-held in a large building x0.42-0.67 APE (smoother), Oxford and GrandTour neutral,
 a few sequences worse (up to x1.8), and a private hand-held rig (MEMS gyro bias ~0.7 deg/s at
 rest, no bias source) broken on 8/8 sequences (x6 to x1400 APE; maps with doubled walls,
 1.2-2.7x the occupied voxels). Raising `sigma_deg_per_s` to 5 removes most of the
 harm but also most of the gains. The prior uses raw readings unless an IMU bias source is active
 (at the time, only the smoother's `imu_bias_tracking`, off by default); turning that on did not fix the rig.
+Its cause was a delay between the stamps of its two sensors, not the bias: with it corrected, the prior helps there too.
 Refusing whole registrations on a LIO vs gyro
 disagreement instead was tried and dropped: a sliding window only bounds the
 drift rate, longer ones need the gyro bias first, and without a gyro-aware
 estimator the kept prediction has a wheel-odometry heading.
+
+**Clock check** (`check_clock`, on by default; `GyroClockCheck.h`). With an uncorrected delay between the
+LiDAR and the IMU (some tens of ms) the prior pulls each scan to the rotation of another moment and breaks
+runs that work without it. So each registered scan rotation is compared with the gyroscope moved by -200 to
++200 ms. When the evidence favors a delay within `max_clock_delay` (25 ms), usually in the first seconds of
+motion, the prior goes on in full; if it favors a larger one, a warning tells the delay and the prior is not
+used. Until then it is only used where the clock does not matter (`gyroRotationDependsOnClock()`): when the
+rotation would change by less than its sigma with any delay of up to 1 s, i.e. at rest or in a steady turn,
+and the last scan agrees (a gyroscope that lags still reads zero when the motion has already started).
+The first scans count for the accuracy of the whole run, also at rest. The check
+integrates the raw gyroscope (the bias that an estimator removes changes while running, which looks like a
+delay) and only counts scans where the angular velocity changes enough to tell the delays apart. The verdict
+is final, because registrations that follow the gyroscope no longer show the delay: a clock that drifts
+after the start is not detected. `adaptive_decimation` skips no scans until the verdict. Reported at shutdown
+(`Run totals: gyro_clock=shared|wrong|undecided`).
 
 ## ICP prior covariance from the prior-free innovation (`prior_cov_from_innovation`)
 
@@ -931,6 +994,9 @@ columns get `t` of up to 4 s. `MiddleIsZero` then moves the scan time (and the p
 stamp) ~1.5 s into the future, the smoother takes it as its chain tail and drops the next
 real readings as non-monotonic, its prediction runs away and the plausibility guard
 resets it; in a map-less (online geo-reference) run, {map} came back 222 m off.
+Also seen on healthy Ousters (TIERS, VBR): the columns of lost packets, and those of the
+first scan before the driver started (13 % to 97 % of it), come without returns and with one
+meaningless `t` below 2^32 ns. Hence distinct times below: such a block counts once.
 
 `observationFromRawSensor()` runs one `PointTimeOutlierFilter` per sensor label on each
 observation right after its generators: before the multi-LiDAR time shift and the
@@ -940,7 +1006,9 @@ given, so a minority of bad scans does not move it. Margin: the largest of `marg
 (0.5) of its width, `min_margin` (10 ms) and the sensor period (median interval between
 scan stamps), so sensors that drop no-return points (a narrow sector, then a full sweep)
 never lose good points. Points out of it are removed with all their fields (in-place
-compaction); nothing before `min_window_length` (10) scans. The local map rebuild checks
+compaction). Before `min_window_length` (10) scans, the usual range is that of the bulk of
+the scan itself: median +- the largest of twice the MAD of its distinct times and 0.11 s
+(then the same margin), so sweeps of up to 0.2 s are never clipped. The local map rebuild checks
 old keyframes against a copy of the scan thread filters, taken under `state_mtx_` at each
 rebuild, without learning (`check()`), and logs at DEBUG. On by default
 (`MOLA_POINT_TIME_OUTLIERS`); Run totals report filtered scans and points.
@@ -952,9 +1020,38 @@ median error to RTK fixed. No rejection in 27k scans of healthy data: VBR (OS0-1
 College (OS1-64), Oxford Spires (Hesai QT64), GrandTour (Hesai XT32), BotanicGarden
 (VLP-16, Livox Avia), ConSLAM (VLP-16). Cost: ~45 us per 32k-point scan, ~155 us per
 131k-point scan (an equivalent `FilterByExpression` prefilter: ~530 us per 32k points).
-Not covered: scans whose times are compressed but within the usual range, the first
-10 scans after a start or reset, and the raw observations stored in keyframes (simplemap,
-central map), which keep their original times.
+Not covered: scans whose times are compressed but within the usual range, one of the first
+10 scans after a start or reset with half or more of its distinct times wrong, and the raw
+observations stored in keyframes (simplemap, central map), which keep their original times.
+
+## Ray errors of the LiDAR (`ray_correction`, `RayCorrection`, `RayErrorEstimator`)
+
+`applyRayCorrectionTo()` corrects the raw points of each observation (range offset by range, and
+elevation) about its own sensor pose, before the time adjustment, prefilter and de-skew, and again in
+the local map rebuild; the simplemap keeps the scans as measured. With `ray_correction.learn` (off by
+default), three separate pieces: `RayErrorEstimator` measures the error on any stretch of path,
+`RayCorrectionTracker` decides what to apply, and `LidarOdometry_RayCorrection.cpp` applies and logs.
+
+The estimator takes the de-skewed cloud and registered pose of each good scan. Two scans that see the
+same ground cells differ by `f(d2) - f(d1)` plus a plane, which is eliminated together with any
+`a + b d^2` (not observable: it is a bend of the map; never add a prior to that term) and with a rise and
+a tilt along the time of each sweep, without which the table changes with the choice of scans. It answers
+only about the near ranges, assumed right from 7 m on. An offset of the elevation is fitted as a rival, but
+never given: natural ground looks like a bowl to any LiDAR. The correction in use is added back to what is
+measured, so the answer does not depend on it, and a wrong one cannot confirm itself. The work of a scan is
+spread over the next calls. With `read_only` the trajectories are those of `off`.
+
+`ray_correction.size_from_gravity` (off by default) adds a second source that shares no error with the
+ground. `BendMeter` reads gravity in the frame of the registered path (raw accelerometer, turned with the
+registered attitudes, minus the acceleration of the registered positions; no state estimator), and a
+Kalman filter splits its tilt in a bend per meter, a part fixed to the body (bias, mounting) and a random
+walk. The correction in use is an input of that filter, so its answer is always the bend without it, and
+the correction that would leave none. `RayCorrectionSizer` turns that into the size of the table, or an
+elevation if there is no table. An elevation is only taken before `last_start` meters: with the first
+part of the map bent and the rest straight, loops close worse than with a steady bend. How much an
+elevation bends the path (`bend_per_elevation`) is a prior from outdoor recordings, only learned while a
+correction is applied: it is larger where the floor is seen from close. `hasFixedElevations()` leaves out
+LiDARs without rings.
 
 ## `ESTIMATED_OBSERVATION_RADIUS` is fed back through the range filter
 
@@ -1097,12 +1194,14 @@ session.
 dataset no longer contains, so they must be flushed explicitly or they are lost:
 `flushPendingLidarScans()` releases them regardless of coverage and blocks until
 the worker is idle. `shutdownCleanup()` calls it, which covers everything going
-through `onQuit()`; `mola-lidar-odometry-cli` calls it directly after the replay
-loop, because it reads `estimatedTrajectory()` before that point. Its optional
+through `onQuit()`, and so does `onEndOfInput()` (`mola::BusyStatusProvider`,
+called by `mola::OfflineReplay` at the end of the input); `mola-lidar-odometry-cli`
+calls it from its own end-of-input hook, with the callback below. Its optional
 callback runs after each flushed scan in lossless mode (scans released one at a
 time), which the CLI uses to sample `--output-tum-path-fused` while the estimator
 still holds each scan's state. Note that
-`isBusy()` deliberately does **not** count the wait list: callers poll it between
+`isBusy()` (the `mola::BusyStatusProvider` one) deliberately does **not** count
+the wait list: callers poll it between
 observations, and a parked scan is only released by a later observation, so
 counting it there would deadlock. What it does count is every scan enqueued on
 `worker_lidar_` until it finishes or the pool drops it (`lidar_tasks_alive_`, a
@@ -1191,12 +1290,23 @@ timestamps so the time-ordered pruning stays valid.
 **Between keyframes (optional):** a pipeline file may add
 `insert_observation_between_keyframes` (a filter list, as
 `insert_observation_into_local_map`) with its policy in
-`params.local_map_updates.between_keyframes` (the same keys). A third decider,
-`state_.kf_decider_between_keyframes`, gets every scan inserted by either
-pipeline; a scan that is not a keyframe but passes it (and the keyframe's other
-conditions: good ICP, mapping on, motion model, not frozen) is merged with that
-pipeline instead. Meant for layers whose update is cheap (cell statistics). Not
-replayed by a local map rebuild, which uses the keyframe pipeline only.
+`params.local_map_updates.between_keyframes` (the same keys). Its decider, in
+`state_.kf_decider_between_keyframes`, gets the keyframes and the scans inserted
+by that pipeline; a scan that is not a keyframe but passes it (and the keyframe's
+other conditions: good ICP, mapping on, motion model, not frozen) is merged with
+that pipeline instead. More pipelines take consecutive suffixes (`..._2` with
+`between_keyframes_2`...; a gap is an error), each with its own policy and
+decider. The policies are kept in a deque, as the parameter source holds the
+address of each distance. A pipeline never acts with a distance of
+`NEVER_BETWEEN_KEYFRAMES` (1e6 m) or more, not even with an empty decider, nor if
+it feeds a `mola::KeyframePointCloudMap` (each insertion is a keyframe). Meant for
+layers whose update is cheap. Not replayed by a local map rebuild, which uses the
+keyframe pipeline only. `test/test_between_keyframes.cpp`.
+
+`DESKEW_WITHOUT_IMU` (pipeline variable): 0 if the scan in process was de-skewed
+with an IMU method, 1 if not (`Linear`, `None`, no times per point, or the motion
+could not be reconstructed). Set in `preprocessScan()` after the filters, so these
+still see the value of the previous scan.
 
 ## Non-repetitive (solid-state) LiDARs (e.g. Livox AVIA)
 
@@ -1326,17 +1436,11 @@ at about +21% per scan.
 `blocks/observations-gicp.yaml` sets the ICP stage's rule from
 `MOLA_DECIMATE_METHOD_ICP`, whose `$define` default is `MOLA_DECIMATE_METHOD`, so
 setting only the latter still changes both stages (and
-`lidar3d-default-voxelavg.yaml` still does). The Oxford Spires and FoMo
-profiles set the ICP stage to one point per 1 m voxel, closest to the voxel
-average when `MOLA_ICP_POINTS=keypoints`; the map stage is unchanged.
-`MOLA_ICP_POINTS=default` restores their previous ICP layer exactly. Its profile
-default depends on the map mode: `keypoints` with `MOLA_MAP_MODE=default`, but
-`default` with `MOLA_MAP_MODE=dual-cells`, the profile default (the measured
-dual cells setup keeps the previous ICP layer). Keep both selectors working:
-benchmark rows that force the defaults use them. Not a pipeline
-default: the same ICP layer breaks the GrandTour stair and arc missions. KITTI
-keeps its layer: with the LiDAR-only smoother, keypoint layers coarser than 1 m
-slip at a sharp turn exit on one sequence, with no voxel size at a safe margin. A pipeline that
+`lidar3d-default-voxelavg.yaml` still does). One point per 1 m voxel, closest to
+the voxel average, was tried for the ICP stage of the point map: better on Oxford
+Spires and FoMo, but it breaks the GrandTour stair and arc missions, and on KITTI
+layers coarser than 1 m slip at a sharp turn exit on one sequence. The dual map
+gives those points to the cells instead, and the GICP stage keeps its own. A pipeline that
 folds both stages into one filter (`lidar3d-gicp-single-filter.yaml`) has a
 single rule and ignores `MOLA_DECIMATE_METHOD_ICP`.
 
@@ -1466,9 +1570,12 @@ The applied rotation is logged once at INFO and written to the local map's
 a re-leveled map frame is not pose-comparable with one without it.
 
 All or nothing: if a local-map layer cannot change its frame
-(`can_transform_to_new_map_frame()`: neither a points map nor merge-capable,
-e.g. the `cells` layer of the dual-cells profiles, a `VoxelStatsMap`), the
-re-level is dropped with a warning before anything is touched.
+(`can_transform_to_new_map_frame()`: neither a points map nor merge-capable),
+the re-level is dropped with a warning before anything is touched. The `cells`
+layer of the dual-cells profiles (`VoxelStatsMap`) is merge-capable since the
+mola_metric_maps release after 3.8.0: its cells move by their statistics and
+are re-binned by their moved means (cells landing in one voxel merge). With an
+older mola_metric_maps the re-level of those profiles is dropped.
 
 ## Checking the initial IMU leveling (`imu_initial_calibration_check_*`)
 
@@ -1477,7 +1584,10 @@ measures gravity only while the platform is still. Its dispersion gate cannot
 see a steady acceleration (the average tilts by atan(a/g) with no dispersion),
 and when no window passes it, it times out and accepts the latest, moving window
 (`imu_initial_calibration_dispersion_timeout`, 3 s of IMU data fed to the
-calibrator; scans are dropped while it waits).
+calibrator; scans are dropped while it waits). Without a single IMU sample it
+waits forever, or starts as `FixedPose` after
+`imu_initial_calibration_no_imu_timeout` (0 = off). The ROS 2 launch file selects
+this method, with that limit at 5 s, for `gnss_mode:=live_georef` only.
 So, once initialized, `mola::InitialLevelCheck` (`InitialLevelCheck.h`) fits
 gravity in the map frame to the odometry's own positions and attitudes plus
 the double-integrated specific force, over
@@ -1602,6 +1712,10 @@ Trajectory-to-trajectory comparisons are only meaningful under all of:
 - **`taskset -c N`**: `tbb::parallel_reduce` is FP non-associative, so thread
   scheduling changes the result. Pinning makes runs bit-identical; check with
   `md5sum` on the output `.tum` before comparing anything.
+- the CLI replays with `mola::OfflineReplay`: each entry is delivered only once
+  every module is idle, so nothing is dropped and the input order does not
+  depend on timing. `test_lidar_odometry_*` `RunDataset.Repeatable` runs the
+  same rawlog twice in one process and requires identical trajectories.
 - **`MOLA_ASYNC_BACKEND=false`** when using the smoother state estimator (its
   async serving path is non-deterministic). `mola-lidar-odometry-cli` now
   defaults it to false itself (it is a batch tool with no real-time deadline,
@@ -1654,7 +1768,12 @@ Notes:
 - Extra modules receive **every** observation of each dataset entry, not just
   the one the LiDAR odometry consumes, and they receive it *before* the LiDAR
   odometry, so what they contribute to the state estimator is already there when
-  the LiDAR odometry asks it for a motion prior.
+  the LiDAR odometry asks it for a motion prior. The order is that of the
+  `mola::OfflineReplay` consumers: extra modules (all), the odometry (images, with
+  `simplemap.attach_observations`), the estimator (the picked observation), the
+  odometry (the picked observation). Any module implementing
+  `mola::BusyStatusProvider` is waited for after each entry and flushed at the
+  end (extra modules before the odometry, the estimator after it).
 - A module must do its work in `onNewObservation()`. There is no spin thread
   here; `mola::VisualSlam` is synchronous by design and therefore deterministic.
 - Sensors the LiDAR odometry ignores are not published by default. `--module`
@@ -1731,6 +1850,9 @@ pipeline YAML, not read directly in C++.)
 | `MOLA_LOCALMAP_PLANE_REG_LAMBDA` | double | 0.001 | `pipelines/lidar3d-gicp.yaml` | Variance asserted along the estimated surface normal, i.e. the plane-confidence ratio (0.001 == 1000:1). **Not a tuning knob**: raising it measured monotonically worse on KITTI |
 | `MOLA_OBSLAYER_PLANE_REG_LAMBDA` | double | 0.001 | `pipelines/lidar3d-gicp.yaml` | Idem, scan side |
 | `MOLA_LOCALMAP_MIN_NEIGHBORS_TO_CACHE_COV` | int | 0 (= `k`) | `pipelines/lidar3d-gicp.yaml` | `mola::IncrementalPointCloud` only: neighbors a point must have been found with for its covariance to enter the cache, so a thin-neighborhood estimate (in particular the isotropic fallback) is not frozen for the point's whole life. 1 caches everything, the behavior before it existed. ATE-neutral over seven sequences at a runtime cost inside the run-to-run spread. Do not pair with a narrow `MAX_DISTANCE_FOR_COV`: k neighbors inside a small radius is rarely satisfiable, so the cache stops admitting and those points are searched again on every query after each map update |
+| `MOLA_LOCALMAP_JOINT_PAIR_DIRECTION` | bool | true | `pipelines/blocks/{localmap,observations}-gicp.yaml` | `mola::IncrementalPointCloud` only: direction of each cov-to-cov pair from the neighbors of both points together, instead of the sum of both covariances. Must be on in both the map and the scan, with the same `PLANE_REG_LAMBDA` in both |
+| `MOLA_LOCALMAP_NEW_SURFACE_PATH` | double | 0.22 | `pipelines/blocks/localmap-gicp.yaml` | `mola::IncrementalPointCloud` only (the class default is 0, off): pairs with surfaces that appeared less than this path ago [m] only count by their excess over the others; 0 disables it. Their negligible weight is a huge covariance for `Censi3D`: it needs `MOLA_ICP_COV_MAX_PAIR_SIGMA` |
+| `MOLA_ICP_COV_MAX_PAIR_SIGMA` | double | 1.4142 | `pipelines/blocks/icp-gicp.yaml` | Upper bound [m] of the sigma of a pairing in the registration covariance (`Censi3D`), that of a regular GICP pairing; 0 for none. Without it, pairs with a negligible weight make the covariance grow to meters, and the motion model is discarded |
 | `MOLA_INCREMENTAL_MAP_MIN_POINT_DISTANCE` | double | 0.05 | `pipelines/lidar3d-gicp.yaml` | `mola::IncrementalPointCloud` only: inserted points closer than this [m] to an existing map point are dropped, bounding map density under scan overlap. 0.05 measured accuracy-neutral on average over 36 sequences with ~20% less CPU and ~half the memory; 0 keeps every point (behavior before it existed) |
 | `MOLA_GCW_ENABLED` | bool | false | `pipelines/lidar3d-gicp.yaml` | Enables mp2p_icp's per-pairing weight by map surface geometry class. Inert while the weights are all ones |
 | `MOLA_GCW_VARIABLE` | string | `incidence` | `pipelines/lidar3d-gicp.yaml` | `incidence` (gravity-free) or `verticality` (needs a gravity source) |
@@ -1743,7 +1865,8 @@ pipeline YAML, not read directly in C++.)
 | `MOLA_LO_DEBUG_ICP_QUALITY` | bool | false | `module/src/LidarOdometry_ProcessScan.cpp` | Trace ICP quality metrics per scan |
 | `MOLA_ICP_PRIOR_WEIGHT` | double | 1.0 (no change) | `pipelines/lidar3d-gicp.yaml` | Multiplies the information matrix of the pose prior handed to the ICP solver. The prior is one residual against as many residuals as there are pairings, so at unit weight it breaks ties rather than constraining anything. Raise it where the motion source is worth more than a single point pairing |
 | `MOLA_MAX_REGISTRATION_MAHALANOBIS` | double | 0 (off) | `pipelines/lidar3d-gicp.yaml` | Largest distance, in sigmas of the state estimator's predicted pose covariance, that a registration may sit from that prediction and still be accepted. Only meaningful if the estimator reports an honest covariance: a filter whose covariance is dominated by a constant floor can make the statistic poorly reflect the actual prediction error. A rejection here does not count as a bad ICP, so it cannot trigger the sustained-failure recovery path |
-| `MOLA_GYRO_ROTATION_PRIOR` / `_SIGMA_DEG` / `_SIGMA_DEG_PER_S` | bool / double / double | false / 0.05 / 0.5 | `pipelines/blocks/acceptance.yaml` | ICP prior rotation from the last registered pose and the gyroscope (see "Gyroscope rotation prior for ICP") |
+| `MOLA_GYRO_ROTATION_PRIOR` / `_SIGMA_DEG` / `_SIGMA_DEG_PER_S` | bool / double / double | false (dual map: true) / 0.05 / 0.5 | `pipelines/blocks/acceptance.yaml` | ICP prior rotation from the last registered pose and the gyroscope (see "Gyroscope rotation prior for ICP") |
+| `MOLA_GYRO_ROTATION_PRIOR_CHECK_CLOCK` / `_MAX_CLOCK_DELAY` | bool / double | true / 0.025 | `pipelines/blocks/acceptance.yaml` | Use the prior only if the LiDAR and gyroscope stamps agree within this many seconds, measured online (same section) |
 | `MOLA_LO_REG_GATE_LOG` | string | (empty = off) | `module/src/LidarOdometry_ProcessScan.cpp` | Path to a TSV dump, one row per scan: correction, predicted and ICP sigmas, and the Mahalanobis statistic, for choosing the threshold above from data. Same idiom as `MOLA_LO_MAP_GATE_LOG` |
 | `MOLA_LO_PRIOR_DIAG_LOG` | string | (empty = off) | `module/src/LidarOdometry_ProcessScan.cpp` | Path (`%p` = process id) to a CSV dump, one row per registration: prior and pairing information, solver chi-square, prior residual, registration covariance |
 | `MOLA_DIAG_REG_COV_SCALE` | double | 1 (no change) | `module/src/LidarOdometry_ProcessScan.cpp` | Diagnostic knob: scales the solver's registration covariance handed downstream (state estimator, last pose); a learned covariance is not scaled. Must be finite and > 0 |
@@ -1856,30 +1979,50 @@ MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versi
 | `MOLA_KERNEL_NAVSTATE_FILTER_HAS_RESET_MOTION` | `LidarOdometry_ProcessScan.cpp`, `test_relocalization_request.cpp` | mola_kernel | 3.5.0 | 2026-11-10 | no: jazzy (3.4.0) |
 | `MOLA_RELOCALIZATION_HAS_ABORT` | `LidarOdometry_InitialLocalization.cpp` | mola_relocalization | 3.5.0 | 2026-11-02 | no: jazzy (3.4.0) |
 | `__has_include(<mp2p_icp/LearnedCovarianceEstimator.h>)` (`MOLA_LO_HAS_MP2P_LEARNED_COVARIANCE`) | `LidarOdometry.h`, `LidarOdometry_{Initialize,ProcessScan,LearnedCovariance}.cpp` | mp2p_icp | 3.2.0 | 2026-11-04 | no: jazzy (3.1.0) |
+| `__has_include(<mola_kernel/utils/OfflineReplay.h>)` (`MOLA_LO_HAS_OFFLINE_REPLAY`) | `LidarOdometry.h`, `LidarOdometry_Main.cpp`, `mola-lidar-odometry-cli.cpp`, `test_lidar_odometry_{rawlog,rosbag2}.cpp` | mola_kernel | 3.9.0 | 2026-12-12 | no: jazzy (3.4.0) |
 | `MP2P_ICP_HAS_ESTIMATE_UP_COVARIANCE`, `MP2P_ICP_HAS_UP_REFERENCES_CHECK` | `WallUpReader.cpp`, `CMakeLists.txt` (warnings), `test_wall_up_reader.cpp` | mp2p_icp | 3.3.0 | 2026-11-26 | no: humble (3.2.1), jazzy (3.1.0) |
 | `MP2P_ICP_HAS_MEASUREMENT_INFORMATION` | `LidarOdometry_ProcessScan.cpp` (`MOLA_LO_PRIOR_DIAG_LOG` pairing information; `prior_cov_from_innovation`) | mp2p_icp | 3.2.1 | 2026-12-04 | no: jazzy (3.1.0) |
+| `MP2P_ICP_HAS_DESKEW_SKIP_COUNT` | `LidarOdometry_ProcessScan.cpp` (`scans_without_deskew` run total) | mp2p_icp | the release after 3.4.0 | 2026-12-23 | no: not released yet |
 | `MP2P_ICP_HAS_GAUSS_NEWTON_DIAGNOSTICS` | `LidarOdometry_ProcessScan.cpp` (`MOLA_LO_PRIOR_DIAG_LOG` solver columns) | mp2p_icp | 3.4.0 | 2026-12-04 | no: not released yet |
+| `MRPT_VERSION >= 0x030700` (YAML printer quotes strings) | `LidarOdometry_ProcessScan.cpp` (`yamlVectorString()`) | MRPT | 3.7.0 | 2026-12-16 | no: humble (3.6.4), jazzy (3.6.2) |
 | `__has_include(<mp2p_icp/keyframe_metadata.h>)`, `MP2P_ICP_HAS_KEYFRAME_METADATA` | `LidarOdometry_{ProcessScan,LocalMapRebuild}.cpp`, `SimplemapLeveling.cpp` | mp2p_icp | 3.3.0 | 2026-11-30 | no: humble (3.2.1), jazzy (3.1.0) |
+| `__has_include(<mola_metric_maps/VoxelStatsMap.h>)` (`MOLA_LO_TEST_HAS_VOXEL_STATS_MAP`) and `VoxelStatsMap` deriving from `mp2p_icp::MetricMapMergeCapable` (the test skips otherwise) | `test_map_frame_relevel.cpp` (`CellLayerMovesWithThePoints`) | mola_metric_maps | the release after 3.8.0 | 2026-12-11 | no: not released yet |
+| `mola_metric_maps_VERSION VERSION_LESS 3.8.0` (the tests then run `lidar3d-gicp.yaml` instead of the default pipeline) | `test/CMakeLists.txt` | mola_metric_maps | 3.8.0 | 2026-12-12 | no: humble (3.6.0) |
 
-## Cells pipeline (`lidar3d-cells.yaml`, experimental)
+## Cells pipelines: the default dual map, and `lidar3d-cells.yaml` (experimental)
 
 Local map `mola::VoxelStatsMap` (layer `cells`) matched by `mp2p_icp::Matcher_VoxelCell`, scan
 side `point_covs` (`FilterPointCovariances` in `observations_filter_2nd_pass`); everything else is
-the GICP pipeline's blocks, with the map insertion gate overridden to 0.2 m / 2 deg. The shipped
-pipelines do not import any of these files.
-`lidar3d-gicp-dual-cells.yaml` keeps the GICP point map and adds the cell layer as a second
-cov2cov block; `MOLA_CELLS_WEIGHT` (default 0.25) sets its share. Two env-selected blocks:
-`MOLA_CELLS_FEED` (`blocks/cells-dual-feed-{keyframes,between}.yaml`: keyframes only, or also
-every 0.2 m / 2 deg via `insert_observation_between_keyframes`) and `MOLA_CELLS_SCAN_SIDE`
-(`blocks/cells-dual-scan-{points,point_covs,keypoints}.yaml`; `point_covs` computes the covariances on
-`decimated_for_icp` after the GICP `observation` layer is filled from it; `keypoints` adds its own scan layer
-`decimated_for_cells`, 1 m voxels, closest to the voxel average, from a 0.25 m layer `cells_keypoints_fine`, which
-`MOLA_CELLS_MAP_INPUT_LAYER` can also select as the cells' map input).
-The Oxford Spires, FoMo and GrandTour profiles run it by default (`MOLA_MAP_MODE=dual-cells`:
-feed `between`, no neighbor fallback, `keypoints`, map input `cells_keypoints_fine`; there
-`MOLA_ICP_POINTS` defaults to `default`). `MOLA_MAP_MODE=default` restores the single point map
-pipeline exactly; like `MOLA_ICP_POINTS`, keep it working (benchmark rows force the defaults).
+the GICP pipeline's blocks, with the map insertion gate overridden to 0.2 m / 2 deg.
+`lidar3d-gicp-dual-cells.yaml`, which **`lidar3d-default.yaml` points to**, keeps the GICP point map and
+adds the cell layer as a second cov2cov block; `MOLA_CELLS_WEIGHT` (default 0.25) sets its share, and
+`MOLA_CELLS_GAUSSIAN_WEIGHT` (0.28) that of the cells without a plane relative to it (a planeless cell is
+wide: with the same weight, it holds the scan where the surface is not known). In both pipelines
+`MOLA_CELLS_LOW_SUPPORT=drop` withholds cells fed by fewer than
+`MOLA_CELLS_LOW_SUPPORT_MIN_RINGS` (2) rings (default `none`), and cells fed by fewer than
+`MOLA_CELLS_THIN_RINGS` rings (3 in the dual pipeline, 0 = off in the cells one) are paired as
+Gaussians without information along the elevation. Two env-selected blocks:
+`MOLA_CELLS_FEED` (`blocks/cells-dual-feed-{keyframes,between,points}.yaml`: keyframes only; also the cells every
+0.5 m / 10 deg, via `insert_observation_between_keyframes`; or, the default, also the holes of the point map, from
+every scan, via `insert_observation_between_keyframes_2` and `min_distance_to_target` of `FilterMerge`,
+unless `DESKEW_WITHOUT_IMU` is 1) and `MOLA_CELLS_SCAN_SIDE`
+(`blocks/cells-dual-scan-{keypoints,points,point_covs}.yaml`; `keypoints`, the default, adds its own scan layer
+`decimated_for_cells`, 1 m voxels, closest to the voxel average, from the 0.25 m layer `cells_keypoints_fine` of
+`blocks/cells-dual-map-input.yaml`; `point_covs` computes the covariances on
+`decimated_for_icp` after the GICP `observation` layer is filled from it). The cells are fed from
+`cells_keypoints_fine` in the three (`MOLA_CELLS_MAP_INPUT_LAYER`): from a sparser layer, keypoints fall in cells
+that never form.
+The cells stay out of the ICP quality (`MOLA_CELLS_COUNT_IN_PAIRED_RATIO=false`) and their sigmas are bounded in the
+registration covariance (`MOLA_ICP_COV_MAX_PAIR_SIGMA`): with points farther apart than the cells (a drone at 80 m), the
+first made every registration fail and the second made the simple estimator refuse its own prediction.
+Its `$define` block sets the defaults that differ from `lidar3d-gicp.yaml` (acceptance threshold 0.25, gyroscope
+rotation prior, stray-return limit, and without a motion model, 50 ICP iterations with the points only). Two helpers of
+`dataset-profile.sh` depart from it, only where measured: `mola_lo_use_point_map` (LiDAR alone: KITTI, KITTI-360,
+Paris-LuCo, rawlog) and `mola_lo_use_strong_cells`
+(Oxford Spires, BotanicGarden, MCD, VBR: cells fed between keyframes too, at full weight). To compare maps on one
+dataset, force `MOLA_ODOMETRY_PIPELINE_YAML`.
 There is deliberately no fallback when the installed mola lacks `VoxelStatsMap`: the run fails
 instead of silently using another map mode (see the release coupling row in "Compatibility gates").
-On GrandTour the point map stays `MOLA_LOCALMAP_CLASS` (IncrementalPointCloud); the cells are a
-second layer.
+The point map stays `MOLA_LOCALMAP_CLASS` (IncrementalPointCloud by default); the cells are a second layer.
+A loaded map may lack that layer (saved with another pipeline): `createMissingLocalMapLayers()` creates it empty,
+and `Matcher_VoxelCell` (mp2p_icp > 3.4.0) skips an empty map, without counting its points as unpaired.
