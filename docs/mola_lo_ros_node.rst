@@ -191,6 +191,11 @@ runs **MOLA-LO** live on point clouds received from a ROS 2 topic, **demonstrati
     * ``gnss_mode`` (default ``none``):
       High-level GNSS usage: ``none | log_only | live_georef | relocalize``.
       ``live_georef`` and ``relocalize`` require ``use_state_estimator:=True``.
+      ``live_georef`` also levels the first pose with the IMU
+      (``initial_localization_method:=InitLocalization::PitchAndRollFromIMU``), which takes 1 to 3
+      seconds of IMU data, unless ``initial_localization_method``, ``initial_pose`` or an initial map
+      are given. If no IMU data arrives in 5 seconds (``MOLA_LO_INITIAL_IMU_NO_DATA_TIMEOUT``), it
+      starts at the default pose, without leveling.
 
     * ``gnss_topic_name`` (default ``gps``):
       Topic name to listen for ``NavSatFix`` input from a GNSS (e.g. ``/gps``).
@@ -272,13 +277,14 @@ runs **MOLA-LO** live on point clouds received from a ROS 2 topic, **demonstrati
 
     * ``adaptive_decimation`` (default ``False``):
       Skip LiDAR scans while the platform moves little, and process every scan when it turns,
-      moves fast, or registration gets marginal. Needs an IMU and ``gyro_rotation_prior:=True``
-      (ignored without it). Sets ``MOLA_ADAPTIVE_DECIMATION``; see that variable in the pipeline
+      moves fast, or registration gets marginal. Needs an IMU and the gyroscope rotation prior
+      (on in the default pipeline; ignored without it). Sets ``MOLA_ADAPTIVE_DECIMATION``; see that variable in the pipeline
       documentation for its budgets.
 
     * ``gyro_rotation_prior`` (default empty):
       ICP rotation prior from the gyroscope (``True``/``False``). Empty keeps
-      ``MOLA_GYRO_ROTATION_PRIOR`` from the environment, else off. See that variable in the
+      ``MOLA_GYRO_ROTATION_PRIOR`` from the environment, else what the pipeline sets: on in the
+      default one, where it checks by itself that both sensors share a clock. See that variable in the
       pipeline documentation for when to enable it.
 
     * ``mola_bridge_odometry_frame`` (default ``odom``):
