@@ -89,6 +89,15 @@ mola_lo_profile_resolve() {
   : "${MOLA_MINIMUM_RANGE_FILTER_L_INFINITY:=false}"
   export MOLA_MINIMUM_RANGE_FILTER_L_INFINITY
 
+  # With the point map alone, whose acceptance threshold is higher: a 16-beam
+  # LiDAR on a climbing drone sees heights that the map does not hold yet, so
+  # fewer points pair even when the registration is right.
+  case "${MOLA_ODOMETRY_PIPELINE_YAML:-}" in
+    *lidar3d-gicp.yaml)
+      mola_lo_profile_settings MOLA_MINIMUM_ICP_QUALITY=0.40
+      ;;
+  esac
+
   mola_lo_bag_slots "$file" || return 1
   MOLA_LO_LAUNCH_FILE=lidar_odometry_from_rosbag1.yaml
   MOLA_LO_CLI_INPUT=(--input-rosbag1 "$MOLA_LO_BAGS_JOINED")
