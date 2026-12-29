@@ -28,6 +28,8 @@
 // MRPT:
 #include <mrpt/system/string_utils.h>
 
+#include <algorithm>
+
 namespace mola
 {
 
@@ -161,6 +163,31 @@ void LidarOdometry::Parameters::SparseScanRefilter::initialize(const Yaml & cfg)
       "sparse_scan_refilter: radius_quantile (%.3f) must be in (0, 1]", radius_quantile));
 }
 
+void LidarOdometry::Parameters::RayCorrectionParameters::initialize(const Yaml & cfg)
+{
+  elevation = mrpt::DEG2RAD(cfg.getOrDefault<double>("elevation_deg", mrpt::RAD2DEG(elevation)));
+  if (cfg.has("range_offsets")) {
+    setRangeOffsets(cfg["range_offsets"].as<std::string>());
+  }
+  if (cfg.has("learn")) {
+    // YAML reads the words off and on as booleans:
+    const std::map<std::string, Learn> modes = {
+      {"off", Learn::Off},
+      {"false", Learn::Off},
+      {"read_only", Learn::ReadOnly},
+      {"on", Learn::On},
+      {"true", Learn::On}};
+    const auto name = cfg["learn"].as<std::string>();
+    const auto it = modes.find(name);
+    ASSERTMSG_(
+      it != modes.end(),
+      mrpt::format("ray_correction: learn '%s' must be off, read_only or on", name.c_str()));
+    learn = it->second;
+  }
+  YAML_LOAD_OPT(size_from_gravity, bool);
+  YAML_LOAD_OPT(log_file, std::string);
+}
+
 void LidarOdometry::Parameters::PriorCovFromInnovation::initialize(const Yaml & cfg)
 {
   YAML_LOAD_OPT(enabled, bool);
@@ -186,6 +213,9 @@ void LidarOdometry::Parameters::GyroRotationPrior::initialize(const Yaml & cfg)
   YAML_LOAD_OPT(sigma_deg_per_s, double);
   YAML_LOAD_OPT(max_reading_gap, double);
   YAML_LOAD_OPT(max_interval, double);
+  YAML_LOAD_OPT(check_clock, bool);
+  YAML_LOAD_OPT(max_clock_delay, double);
+  YAML_LOAD_OPT(max_excess_rotation_deg, double);
 
   ASSERTMSG_(
     sigma_deg > 0, mrpt::format("gyro_rotation_prior: sigma_deg (%f) must be > 0", sigma_deg));
@@ -198,6 +228,12 @@ void LidarOdometry::Parameters::GyroRotationPrior::initialize(const Yaml & cfg)
   ASSERTMSG_(
     max_interval > 0,
     mrpt::format("gyro_rotation_prior: max_interval (%f) must be > 0", max_interval));
+  const double searchRange = GyroClockCheck::Parameters().search_range;
+  ASSERTMSG_(
+    max_clock_delay > 0 && max_clock_delay < searchRange,
+    mrpt::format(
+      "gyro_rotation_prior: max_clock_delay (%f) must be in (0, %.02f)", max_clock_delay,
+      searchRange));
 }
 
 void LidarOdometry::Parameters::AdaptiveDecimation::initialize(const Yaml & cfg)
@@ -260,6 +296,7 @@ void LidarOdometry::Parameters::Visualization::initialize(const Yaml & cfg)
   YAML_LOAD_OPT(tf_tree_link_radius, float);
   YAML_LOAD_OPT(tf_tree_show_names, bool);
   YAML_LOAD_OPT(tf_tree_exclude_frames, std::string);
+  YAML_LOAD_OPT(local_map_hidden_layers, std::string);
   YAML_LOAD_OPT(local_map_point_size, float);
   YAML_LOAD_OPT(hide_back_facing_points, bool);
   YAML_LOAD_OPT(back_facing_max_angle_normals_deg, float);
@@ -446,12 +483,31 @@ void LidarOdometry::Parameters::MapUpdateOptions::initialize(const Yaml & cfg, P
 
   YAML_LOAD_OPT(load_map_after_gui_init, bool);
 
-  between_keyframes.reset();
-  if (cfg.has("between_keyframes") && !cfg["between_keyframes"].isNullNode()) {
+  between_keyframes.clear();
+  for (const auto & key : numberedKeys(cfg, "between_keyframes")) {
     parent.load_keyframe_policy(
-      between_keyframes.emplace(), cfg["between_keyframes"], "local_map_updates.between_keyframes",
+      between_keyframes.emplace_back(), cfg[key], ("local_map_updates." + key).c_str(),
       true /*distances_required*/);
   }
+}
+
+std::vector<std::string> LidarOdometry::Parameters::MapUpdateOptions::numberedKeys(
+  const Yaml & c, const std::string & base)
+{
+  std::vector<std::string> keys;
+  for (std::string key = base; c.has(key) && !c[key].isNullNode();
+       key = base + "_" + std::to_string(keys.size() + 1)) {
+    keys.push_back(key);
+  }
+  for (const auto & [k, value] : c.asMapRange()) {
+    const auto key = k.as<std::string>();
+    const bool read = std::find(keys.begin(), keys.end(), key) != keys.end();
+    ASSERTMSG_(
+      read || value.isNullNode() || key.rfind(base, 0) != 0,
+      "`" + key + "` would be ignored: the numbers must be consecutive, `" + base + "`, `" + base +
+        "_2`, `" + base + "_3`...");
+  }
+  return keys;
 }
 
 void LidarOdometry::Parameters::TrajectoryOutputOptions::initialize(const Yaml & cfg)
@@ -476,6 +532,7 @@ void LidarOdometry::Parameters::InitialLocalizationOptions::initialize(const Yam
   YAML_LOAD_OPT(imu_initial_calibration_min_samples, uint32_t);
   YAML_LOAD_OPT(imu_initial_calibration_max_dispersion_deg, double);
   YAML_LOAD_OPT(imu_initial_calibration_dispersion_timeout, double);
+  YAML_LOAD_OPT(imu_initial_calibration_no_imu_timeout, double);
   YAML_LOAD_OPT(imu_initial_calibration_check_seconds, double);
   YAML_LOAD_OPT(imu_initial_calibration_check_min_tilt_deg, double);
   YAML_LOAD_OPT(imu_initial_calibration_sample_count, uint32_t);
@@ -536,6 +593,11 @@ void LidarOdometry::Parameters::InitialLocalizationOptions::GlobalSearch::initia
   YAML_LOAD_OPT(min_quality_margin, double);
   YAML_LOAD_OPT(retry_period, double);
   YAML_LOAD_OPT(motion_odometry_sensor_label, std::string);
+  YAML_LOAD_OPT(after_gap, bool);
+  YAML_LOAD_OPT(after_gap_min_time, double);
+  YAML_LOAD_OPT(after_gap_max_yaw_rate_deg, double);
+  YAML_LOAD_OPT(after_gap_speed_change, double);
+  YAML_LOAD_OPT(after_gap_max_half_width_xy, double);
   if (mrpt::system::lowerCase(mrpt::system::trim(motion_odometry_sensor_label)) == "none") {
     motion_odometry_sensor_label.clear();
   }
