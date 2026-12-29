@@ -23,6 +23,7 @@
 #include <mrpt/core/get_env.h>
 #include <mrpt/expr/CRuntimeCompiledExpression.h>
 
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -105,6 +106,20 @@ double mapWindow(const std::string & pipeline, const std::string & key, double o
   mrpt::expr::CRuntimeCompiledExpression expr;
   expr.compile(f.substr(3, f.size() - 4), vars);
   return expr.eval();
+}
+
+// The parameter `thin_cell_rings` of the cell matcher of a pipeline, or -1 if it
+// has no such matcher or parameter:
+int thinCellRings(const std::string & pipeline)
+{
+  const auto cfg = mola::load_yaml_file((pipelinesDir() / pipeline).string());
+  for (const auto & node : cfg["icp_settings_with_vel"]["matchers"].asSequence()) {
+    const auto m = mrpt::containers::yaml(node);
+    if (m["class"].as<std::string>() == "mp2p_icp::Matcher_VoxelCell") {
+      return m["params"].has("thin_cell_rings") ? m["params"]["thin_cell_rings"].as<int>() : -1;
+    }
+  }
+  return -1;
 }
 
 double incrementalMapWindow(double observationRadius)
@@ -232,11 +247,25 @@ TEST(Pipelines, DualCellsBlocksFromEnvironment)
   const ScopedEnv defaults(
     {{"MOLA_CELLS_FEED", nullptr},
      {"MOLA_CELLS_SCAN_SIDE", nullptr},
-     {"MOLA_CELLS_MIN_XYZ_BETWEEN_UPDATES", nullptr}});
+     {"MOLA_CELLS_MAP_INPUT_LAYER", nullptr},
+     {"MOLA_CELLS_MIN_XYZ_BETWEEN_UPDATES", nullptr},
+     {"MOLA_CELLS_MIN_ROT_BETWEEN_UPDATES", nullptr},
+     {"MOLA_POINTS_MIN_DISTANCE_TO_MAP", nullptr}});
 
-  // Defaults: keyframes only, plain scan points.
+  // The cells are fed from their own scan layer, whatever is matched to them:
+  const auto cellsMapInput = [](const mrpt::containers::yaml & cfg, const char * pipeline) {
+    const auto last = mrpt::containers::yaml(cfg[pipeline].asSequence().back());
+    return last["params"]["input_pointcloud_layer"].as<std::string>();
+  };
+
+  // Keyframes only, plain scan points.
   {
-    const auto cfg = mola::load_yaml_file(file);
+    const auto cfg = [&file]() {
+      const ScopedEnv variant(
+        {{"MOLA_CELLS_FEED", "keyframes"}, {"MOLA_CELLS_SCAN_SIDE", "points"}});
+      return mola::load_yaml_file(file);
+    }();
+    EXPECT_EQ(cellsMapInput(cfg, "insert_observation_into_local_map"), "cells_keypoints_fine");
     EXPECT_FALSE(cfg.has("insert_observation_between_keyframes"));
     EXPECT_FALSE(cfg["params"]["local_map_updates"].has("between_keyframes"));
     const auto & m = cfg["icp_settings_with_vel"]["matchers"].asSequence();
@@ -246,13 +275,10 @@ TEST(Pipelines, DualCellsBlocksFromEnvironment)
     EXPECT_EQ(cfg["insert_observation_into_local_map"].asSequence().size(), 2U);
   }
 
-  // Keypoints: the cell matcher gets a scan layer of its own, built at the end
-  // of the first pass, while GICP keeps decimated_for_icp.
+  // Keypoints (default): the cell matcher gets a scan layer of its own, built at
+  // the end of the first pass, while GICP keeps decimated_for_icp.
   {
-    const auto kp = [&file]() {
-      const ScopedEnv variant({{"MOLA_CELLS_SCAN_SIDE", "keypoints"}});
-      return mola::load_yaml_file(file);
-    }();
+    const auto kp = mola::load_yaml_file(file);
     const auto & m = kp["icp_settings_with_vel"]["matchers"].asSequence();
     ASSERT_EQ(m.size(), 2U);
     const auto cells = mrpt::containers::yaml(m.at(1));
@@ -267,18 +293,66 @@ TEST(Pipelines, DualCellsBlocksFromEnvironment)
       "decimated_for_cells");
   }
 
+  // Default feed: that of MOLA_CELLS_FEED=between, plus a second pipeline
+  // between keyframes for the point map alone.
+  {
+    const auto def = mola::load_yaml_file(file);
+    const auto between = [&file]() {
+      const ScopedEnv variant({{"MOLA_CELLS_FEED", "between"}});
+      return mola::load_yaml_file(file);
+    }();
+    const auto & lmu = def["params"]["local_map_updates"];
+    const auto & lmuBetween = between["params"]["local_map_updates"];
+    // The same keyframes, and the same rule for the cells:
+    for (const char * key :
+         {"min_translation_between_keyframes", "min_rotation_between_keyframes"}) {
+      EXPECT_EQ(lmu[key].as<std::string>(), lmuBetween[key].as<std::string>()) << key;
+      EXPECT_EQ(
+        lmu["between_keyframes"][key].as<std::string>(),
+        lmuBetween["between_keyframes"][key].as<std::string>())
+        << key;
+    }
+    EXPECT_EQ(def["insert_observation_into_local_map"].asSequence().size(), 2U);
+    ASSERT_TRUE(def.has("insert_observation_between_keyframes"));
+    EXPECT_EQ(cellsMapInput(def, "insert_observation_between_keyframes"), "cells_keypoints_fine");
+    EXPECT_FALSE(between.has("insert_observation_between_keyframes_2"));
+    EXPECT_FALSE(lmuBetween.has("between_keyframes_2"));
+
+    // The new pipeline feeds the point map, and only with an IMU de-skew:
+    ASSERT_TRUE(def.has("insert_observation_between_keyframes_2"));
+    EXPECT_EQ(def["insert_observation_between_keyframes_2"].asSequence().size(), 1U);
+    EXPECT_EQ(cellsMapInput(def, "insert_observation_between_keyframes_2"), "decimated_for_map");
+    const auto & bk2 = lmu["between_keyframes_2"];
+    EXPECT_TRUE(bk2["measure_from_last_kf_only"].as<bool>());
+    EXPECT_EQ(
+      bk2["min_translation_between_keyframes"].as<std::string>(),
+      "if(DESKEW_WITHOUT_IMU > 0.5, 1e6, 0)");
+    // Not the whole scan:
+    const auto distance = [&file]() {
+      const auto cfg = mola::load_yaml_file(file);
+      const mrpt::containers::yaml filter(
+        cfg["insert_observation_between_keyframes_2"].asSequence().at(0));
+      return filter["params"]["min_distance_to_target"].as<double>();
+    };
+    EXPECT_DOUBLE_EQ(distance(), 0.11);
+    const ScopedEnv variant({{"MOLA_POINTS_MIN_DISTANCE_TO_MAP", "0.2"}});
+    EXPECT_DOUBLE_EQ(distance(), 0.2);
+  }
+
   const auto cfg = [&file]() {
     const ScopedEnv variant(
-      {{"MOLA_CELLS_FEED", "between"}, {"MOLA_CELLS_SCAN_SIDE", "point_covs"}});
+      {{"MOLA_CELLS_SCAN_SIDE", "point_covs"}, {"MOLA_CELLS_FEED", "between"}});
     return mola::load_yaml_file(file);
   }();
 
-  // The cell layer is fed at keyframes and between them:
+  // MOLA_CELLS_FEED=between: the cell layer is fed at keyframes and between them:
   EXPECT_EQ(cfg["insert_observation_into_local_map"].asSequence().size(), 2U);
   ASSERT_TRUE(cfg.has("insert_observation_between_keyframes"));
   EXPECT_EQ(cfg["insert_observation_between_keyframes"].asSequence().size(), 1U);
+  EXPECT_EQ(cellsMapInput(cfg, "insert_observation_between_keyframes"), "cells_keypoints_fine");
   const auto & bk = cfg["params"]["local_map_updates"]["between_keyframes"];
-  EXPECT_DOUBLE_EQ(bk["min_translation_between_keyframes"].as<double>(), 0.2);
+  EXPECT_DOUBLE_EQ(bk["min_translation_between_keyframes"].as<double>(), 0.5);
+  EXPECT_DOUBLE_EQ(bk["min_rotation_between_keyframes"].as<double>(), 10.0);
   // The keyframe policy of the point map is untouched:
   EXPECT_TRUE(cfg["params"]["local_map_updates"].has("min_translation_between_keyframes"));
 
@@ -295,6 +369,67 @@ TEST(Pipelines, DualCellsBlocksFromEnvironment)
   EXPECT_EQ(
     mrpt::containers::yaml(pass2.at(pass2.size() - 2))["class_name"].as<std::string>(),
     "mp2p_icp_filters::FilterMerge");
+}
+
+TEST(Pipelines, DefaultIsTheDualMap)
+{
+  const ScopedEnv unset(
+    {{"MOLA_MINIMUM_ICP_QUALITY", nullptr},
+     {"MOLA_GYRO_ROTATION_PRIOR", nullptr},
+     {"MOLA_OBSERVATION_RADIUS_OUTLIER_RATIO", nullptr},
+     {"MOLA_OBSERVATION_RADIUS_LAYER", nullptr},
+     {"MOLA_GUI_LOCAL_MAP_HIDDEN_LAYERS", nullptr},
+     {"MOLA_MAXIMUM_RANGE_FILTER", nullptr},
+     {"MOLA_MINIMUM_ICP_QUALITY_AT_START", nullptr},
+     {"MOLA_MAX_ICP_ITERATIONS_NO_MOTION_MODEL", nullptr},
+     {"MOLA_CELLS_COUNT_IN_PAIRED_RATIO", nullptr},
+     {"MOLA_ONLY_FIRST_MATCHER_NO_MOTION_MODEL", nullptr},
+     {"MOLA_ICP_COV_MAX_PAIR_SIGMA", nullptr}});
+  const auto load = [](const char * name) {
+    return mola::load_yaml_file((pipelinesDir() / name).string());
+  };
+
+  // The dual map comes with defaults of its own:
+  {
+    const auto cfg = load("lidar3d-default.yaml");
+    EXPECT_EQ(cfg["localmap_generator"].asSequence().size(), 2U);
+    EXPECT_EQ(cfg["icp_settings_with_vel"]["matchers"].asSequence().size(), 2U);
+    const auto & p = cfg["params"];
+    EXPECT_DOUBLE_EQ(p["min_icp_goodness"].as<double>(), 0.25);
+    EXPECT_DOUBLE_EQ(p["min_icp_goodness_at_start"].as<double>(), 0.55);
+    EXPECT_TRUE(p["gyro_rotation_prior"]["enabled"].as<bool>());
+    EXPECT_DOUBLE_EQ(p["observation_radius_outlier_ratio"].as<double>(), 10.0);
+    EXPECT_EQ(p["max_icp_iterations_without_motion_model"].as<int>(), 50);
+    EXPECT_TRUE(p["only_first_matcher_without_motion_model"].as<bool>());
+    EXPECT_EQ(p["observation_radius_layer"].as<std::string>(), "decimated_for_icp");
+    EXPECT_EQ(p["visualization"]["local_map_hidden_layers"].as<std::string>(), "cells");
+    const auto deskew = mrpt::containers::yaml(cfg["observations_deskew_pass"].asSequence().at(0));
+    EXPECT_EQ(deskew["params"]["range_max"].as<std::string>(), "1.6*ESTIMATED_OBSERVATION_RADIUS");
+    // The ICP quality is that of the points alone:
+    const auto cells =
+      mrpt::containers::yaml(cfg["icp_settings_with_vel"]["matchers"].asSequence().at(1));
+    EXPECT_FALSE(cells["params"]["count_in_paired_ratio"].as<bool>());
+    const auto & cov = cfg["icp_settings_with_vel"]["params"]["covariance"];
+    EXPECT_NEAR(cov["max_pair_sigma"].as<double>(), std::sqrt(2.0), 1e-3);
+  }
+  // Which do not change those of the point map:
+  {
+    const auto cfg = load("lidar3d-gicp.yaml");
+    EXPECT_EQ(cfg["localmap_generator"].asSequence().size(), 1U);
+    const auto & p = cfg["params"];
+    EXPECT_DOUBLE_EQ(p["min_icp_goodness"].as<double>(), 0.50);
+    EXPECT_FALSE(p["gyro_rotation_prior"]["enabled"].as<bool>());
+    EXPECT_DOUBLE_EQ(p["observation_radius_outlier_ratio"].as<double>(), 0.0);
+    EXPECT_EQ(p["max_icp_iterations_without_motion_model"].as<int>(), 0);
+  }
+  // And the environment wins:
+  {
+    const ScopedEnv env(
+      {{"MOLA_MINIMUM_ICP_QUALITY", "0.4"}, {"MOLA_GYRO_ROTATION_PRIOR", "false"}});
+    const auto cfg = load("lidar3d-default.yaml");
+    EXPECT_DOUBLE_EQ(cfg["params"]["min_icp_goodness"].as<double>(), 0.4);
+    EXPECT_FALSE(cfg["params"]["gyro_rotation_prior"]["enabled"].as<bool>());
+  }
 }
 
 TEST(Pipelines, CellMapWindowRule)
@@ -376,4 +511,54 @@ TEST(Pipelines, DecimationRulePerStage)
     EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_map"), "DecimateMethod::VoxelAverage");
     EXPECT_EQ(decimationRuleOf(cfg, "decimated_for_icp"), "DecimateMethod::VoxelAverage");
   }
+}
+
+TEST(Pipelines, ThinCellsDefaults)
+{
+  const std::string dual = "lidar3d-gicp-dual-cells.yaml";
+  for (const char * scanSide : {"points", "point_covs", "keypoints"}) {
+    SCOPED_TRACE(scanSide);
+    const ScopedEnv env{{"MOLA_CELLS_SCAN_SIDE", scanSide}, {"MOLA_CELLS_THIN_RINGS", nullptr}};
+    EXPECT_EQ(thinCellRings(dual), 3);
+  }
+  const ScopedEnv unset{{"MOLA_CELLS_SCAN_SIDE", nullptr}, {"MOLA_CELLS_THIN_RINGS", nullptr}};
+  EXPECT_EQ(thinCellRings("lidar3d-cells.yaml"), 0);
+  {
+    const ScopedEnv env{{"MOLA_CELLS_THIN_RINGS", "0"}};
+    EXPECT_EQ(thinCellRings(dual), 0);
+  }
+}
+
+TEST(Pipelines, DeskewWindowFromTheWholeSweep)
+{
+  // Any de-skew whose input is not the raw cloud, which a filter may have
+  // reduced to a small part of the sweep, sizes its window after the raw one:
+  const ScopedEnv unset{{"MOLA_DESKEW_TIME_SPAN_LAYER", nullptr}};
+  size_t checked = 0;
+  for (const auto & file : shippedPipelines()) {
+    SCOPED_TRACE(file.filename().string());
+    const auto cfg = mola::load_yaml_file(file.string());
+    for (const char * pass :
+         {"observations_deskew_pass", "observations_filter_1st_pass",
+          "observations_filter_2nd_pass", "observations_filter_final_pass",
+          "observations_filter_deskew_for_visualization"}) {
+      if (!cfg.has(pass) || !cfg[pass].isSequence()) {
+        continue;
+      }
+      SCOPED_TRACE(pass);
+      for (const auto & f : cfg[pass].asSequence()) {
+        const mrpt::containers::yaml filter(f);
+        if (filter["class_name"].as<std::string>() != "mp2p_icp_filters::FilterDeskew") {
+          continue;
+        }
+        const mrpt::containers::yaml p = filter["params"];
+        if (p["input_pointcloud_layer"].as<std::string>() == "raw") {
+          continue;
+        }
+        EXPECT_EQ(p.getOrDefault<std::string>("time_span_layer", "(none)"), "raw");
+        checked++;
+      }
+    }
+  }
+  EXPECT_GT(checked, 0U);
 }
