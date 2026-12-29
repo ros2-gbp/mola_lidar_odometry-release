@@ -27,6 +27,7 @@
 // mp2p_icp:
 #include <mp2p_icp/optimal_tf_gauss_newton.h>
 #include <mp2p_icp_filters/FilterDeskew.h>
+#include <mp2p_icp_filters/FilterMerge.h>
 #if __has_include(<mp2p_icp/keyframe_metadata.h>)
 #include <mp2p_icp/keyframe_metadata.h>
 #endif
@@ -46,6 +47,7 @@
 #include <mrpt/obs/CObservationVelodyneScan.h>
 #include <mrpt/poses/Lie/SE.h>
 #include <mrpt/poses/Lie/SO.h>
+#include <mrpt/version.h>
 
 // Eigen (CMatrixFixed::asEigen() products):
 #include <unistd.h>
@@ -56,10 +58,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <ostream>
 #include <string>
+#include <string_view>
 
 namespace mola
 {
@@ -274,6 +278,55 @@ double diagRegCovScale()
   }();
   return scale;
 }
+
+/** A vector or pose string ("[x y z]") as a YAML string value, so that it reads
+ *  back as that string and not as a sequence. MRPT's YAML printer quotes such
+ *  strings itself since 3.7; older ones write them as they are. */
+std::string yamlVectorString(const std::string & s)
+{
+#if MRPT_VERSION >= 0x030700
+  return s;
+#else
+  return "'" + s + "'";
+#endif
+}
+
+/// Whether the points of a layer have times, and not all of them the same one.
+/// A cloud without them is not de-skewed.
+bool hasPointTimes(const mp2p_icp::metric_map_t & m, const std::string & layerName)
+{
+  const auto it = m.layers.find(layerName);
+  const auto * pts = it != m.layers.end() ? mp2p_icp::MapToPointsMap(*it->second) : nullptr;
+  const auto * ts = pts != nullptr ? pts->getPointsBufferRef_float_field("t") : nullptr;
+  return ts != nullptr &&
+         std::any_of(ts->begin(), ts->end(), [ts](float t) { return t != ts->front(); });
+}
+
+/// Whether the de-skew stage of a pipeline, if any, uses an IMU-based method.
+bool deskewsWithImu(const mp2p_icp_filters::FilterPipeline & pipeline)
+{
+  for (const auto & stage : pipeline) {
+    auto deskew = std::dynamic_pointer_cast<mp2p_icp_filters::FilterDeskew>(stage);
+    if (!deskew) {
+      continue;
+    }
+    return deskew->method != mp2p_icp_filters::MotionCompensationMethod::None &&
+           deskew->method != mp2p_icp_filters::MotionCompensationMethod::Linear;
+  }
+  return false;
+}
+
+/// Whether a pipeline merges scans into a layer that keeps each one as a keyframe.
+bool feedsKeyframeMap(
+  const mp2p_icp_filters::FilterPipeline & pipeline, const mp2p_icp::metric_map_t & m)
+{
+  return std::any_of(pipeline.begin(), pipeline.end(), [&m](const auto & filter) {
+    const auto merge = std::dynamic_pointer_cast<mp2p_icp_filters::FilterMerge>(filter);
+    const auto it = merge ? m.layers.find(merge->params.target_layer) : m.layers.end();
+    return it != m.layers.end() && it->second->GetRuntimeClass()->className ==
+                                     std::string_view("mola::KeyframePointCloudMap");
+  });
+}
 }  // namespace
 
 bool LidarOdometry::isPipelineUsingIMU() const
@@ -288,24 +341,27 @@ bool LidarOdometry::isPipelineUsingIMU_locked() const
     return *state_.isPipelinesUsingIMU;
   }
 
-  const auto hasDeskewStage = [](const mp2p_icp_filters::FilterPipeline & pipeline) {
-    for (const auto & stage : pipeline) {
-      auto deskew = std::dynamic_pointer_cast<mp2p_icp_filters::FilterDeskew>(stage);
-      if (!deskew) {
-        continue;
-      }
-      // It's deskew: we need IMU if using IMU-based methods:
-      return deskew->method != mp2p_icp_filters::MotionCompensationMethod::None &&
-             deskew->method != mp2p_icp_filters::MotionCompensationMethod::Linear;
-    }
-    return false;
-  };
-
   state_.isPipelinesUsingIMU =
-    hasDeskewStage(state_.pc_filter1) || hasDeskewStage(state_.pc_filter2) ||
-    hasDeskewStage(state_.pc_filter3) || hasDeskewStage(state_.pc_deskew);
+    deskewsWithImu(state_.pc_filter1) || deskewsWithImu(state_.pc_filter2) ||
+    deskewsWithImu(state_.pc_filter3) || deskewsWithImu(state_.pc_deskew);
 
   return *state_.isPipelinesUsingIMU;
+}
+
+uint64_t LidarOdometry::cloudsWithoutDeskew_locked() const
+{
+  uint64_t count = 0;
+#if defined(MP2P_ICP_HAS_DESKEW_SKIP_COUNT)
+  for (const auto * pipeline : {&state_.pc_deskew, &state_.pc_filter1, &state_.pc_filter2}) {
+    for (const auto & stage : *pipeline) {
+      if (const auto deskew = std::dynamic_pointer_cast<mp2p_icp_filters::FilterDeskew>(stage);
+          deskew) {
+        count += deskew->clouds_without_deskew();
+      }
+    }
+  }
+#endif
+  return count;
 }
 
 bool LidarOdometry::localMapScansAreDeskewed() const
@@ -499,7 +555,7 @@ void LidarOdometry::applyMapFrameRelevel()
     auto lckMapContents = mrpt::lockHelper(local_map_content_mtx_);
     if (state_.local_map) {
       transform_to_new_map_frame(*state_.local_map, b);
-      state_.local_map->metadata["map_frame_relevel_rotation"] = "'" + b.asString() + "'";
+      state_.local_map->metadata["map_frame_relevel_rotation"] = yamlVectorString(b.asString());
     }
   }
   state_.mark_local_map_as_updated(true /*force_republish*/);
@@ -529,6 +585,10 @@ void LidarOdometry::applyMapFrameRelevel()
   if (state_.initial_pose) {
     state_.initial_pose = b + *state_.initial_pose;
   }
+  if (state_.ray_correction_tracker) {
+    state_.ray_correction_tracker->forgetScans();
+  }
+  state_.bend_meter.clear();
   if (state_.last_motion_model_output) {
     state_.last_motion_model_output->pose.changeCoordinatesReference(b);
     // `twist` is in the vehicle frame, hence invariant.
@@ -536,8 +596,8 @@ void LidarOdometry::applyMapFrameRelevel()
   if (state_.kf_decider_local_map) {
     state_.kf_decider_local_map->transform_left_multiply(b);
   }
-  if (state_.kf_decider_between_keyframes) {
-    state_.kf_decider_between_keyframes->transform_left_multiply(b);
+  for (auto & decider : state_.kf_decider_between_keyframes) {
+    decider.transform_left_multiply(b);
   }
   if (state_.kf_decider_simplemap) {
     state_.kf_decider_simplemap->transform_left_multiply(b);
@@ -778,7 +838,10 @@ void LidarOdometry::processLidarScan(  // NOLINT
   }
 
   // Adaptive decimation, driven by the motion since the last processed scan:
-  if (params_.adaptive_decimation.enabled && adaptiveDecimationSkips(*obs, imuCoverageEndTime)) {
+  if (
+    params_.adaptive_decimation.enabled &&
+    gyroRotationPriorVerdict() == GyroClockCheck::Verdict::SharedClock &&
+    adaptiveDecimationSkips(*obs, imuCoverageEndTime)) {
     return;
   }
 
@@ -821,12 +884,11 @@ void LidarOdometry::processLidarScan(  // NOLINT
     state_.last_lidar_sensor_poses[o->sensorLabel] = sp;
   }
 
-  // Stage 1: points, de-skew and filters:
-  std::optional<PreprocessedScan> preprocessed = preprocessScan(*obs, sf);
-  if (!preprocessed) {
-    // A scan dropped here was never registered: with a single LiDAR, the last
-    // registered one stays the reference of min_time_between_scans, so a
-    // dropped scan does not stretch the gap between registrations.
+  // For the scans dropped from here on, without being registered:
+  const auto onScanDropped = [&]() {
+    // With a single LiDAR, the last registered scan stays the reference of
+    // min_time_between_scans, so a dropped one does not stretch the gap
+    // between registrations.
     if (sf.size() == 1) {
       if (last_obs_tim) {
         state_.last_obs_tim_by_label[obs->sensorLabel] = *last_obs_tim;
@@ -837,6 +899,12 @@ void LidarOdometry::processLidarScan(  // NOLINT
     if (params_.adaptive_decimation.enabled) {
       state_.adaptive_decimation.onScanDropped();
     }
+  };
+
+  // Stage 1: points, de-skew and filters:
+  std::optional<PreprocessedScan> preprocessed = preprocessScan(*obs, sf);
+  if (!preprocessed) {
+    onScanDropped();
     return;
   }
   // The stages below read and update these:
@@ -858,8 +926,9 @@ void LidarOdometry::processLidarScan(  // NOLINT
 
   // local map: used for LIDAR odometry:
   bool updateLocalMap = false;
-  // Only with insert_observation_between_keyframes: a top-up of some layers.
-  bool updateBetweenKeyframes = false;
+  // Only with insert_observation_between_keyframes: the pipelines that top up
+  // some layers with this scan.
+  std::vector<size_t> updateBetweenKeyframes;
 
   // Simplemap: an optional map to be saved to disk at the end of the mapping
   // session:
@@ -871,6 +940,8 @@ void LidarOdometry::processLidarScan(  // NOLINT
 
   // A stall long enough restarts the local map at the current pose:
   bool recoverFromStallNow = false;
+  // The same for a map in its first scans, which do not fit well enough:
+  bool restartUnreliableStart = false;
 
   // Whether this scan's keyframe will be pushed to a central-map backend
   // (e.g. mola_mapper_3d), at the same sparsity as the self-written simplemap
@@ -885,6 +956,7 @@ void LidarOdometry::processLidarScan(  // NOLINT
 
   // First time we cannot do ICP since we need at least two pointclouds:
   ASSERT_(state_.local_map);
+  createMissingLocalMapLayers();
 
   // A pending global search for the initial pose. Its scan is not registered
   // afterwards, even if localized: the search may take long, and the next scan
@@ -943,6 +1015,18 @@ void LidarOdometry::processLidarScan(  // NOLINT
     }
   }
   state_.last_motion_model_used = hasMotionModel;
+
+  // After a gap in the scans, the pose may have to be searched (see below), with a whole scan:
+  std::optional<double> gapToSearch;
+  if (params_.initial_localization.global_search.after_gap) {
+    if (!hasMotionModel) {
+      gapToSearch = gapToSearchAfter(mrpt::Clock::toDouble(scan_ref_time));
+    }
+    if (isPartialScanAfterGap(*observation, gapToSearch.has_value())) {
+      onScanDropped();
+      return;
+    }
+  }
 
   tleMotion.stop();
 
@@ -1056,14 +1140,26 @@ void LidarOdometry::processLidarScan(  // NOLINT
 
     // Rotation since the last registered pose, from the gyroscope:
     if (
-      params_.gyro_rotation_prior.enabled && state_.last_lidar_pose_stamp.has_value() &&
-      state_.step_counter_post_relocalization == 0) {
+      gyroRotationPriorVerdict() != GyroClockCheck::Verdict::WrongClock &&
+      state_.last_lidar_pose_stamp.has_value() && state_.step_counter_post_relocalization == 0) {
       diagGyroPrior = applyGyroRotationPrior(in, mrpt::Clock::toDouble(scan_ref_time));
     }
 
     // If we don't have a valid twist estimation, use a larger ICP
     // correspondence threshold:
     in.align_kind = hasMotionModel ? AlignKind::RegularOdometry : AlignKind::NoMotionModel;
+
+    // After a gap, the scan may be too far from that guess to converge:
+    bool startsAfterGap = false;
+    if (gapToSearch) {
+      const ProfilerEntry tleSearch(profiler_, "onLidar.2d.search_after_gap");
+      const auto found =
+        searchPoseAfterGap(*observation, mrpt::Clock::toDouble(scan_ref_time), *gapToSearch);
+      if (found) {
+        in.init_guess_local_wrt_global = *found;
+        startsAfterGap = true;
+      }
+    }
 
     // Run totals (reported at shutdown). Counted here rather than where the
     // warning is emitted, because that one is throttled.
@@ -1301,6 +1397,17 @@ void LidarOdometry::processLidarScan(  // NOLINT
     // How far this registration landed from the prediction it started from.
     // Computed when the diagnostic log is on, and whenever the gate below is
     // armed, since the gate is exactly a threshold on these numbers.
+    // The first registrations of a new map may need a higher quality:
+    constexpr size_t MAX_POSES_AT_START = 10;
+    const bool canRestartMap = params_.local_map_updates.enabled && !state_.map_has_been_loaded;
+    const bool isFirstRegistration = canRestartMap && state_.estimated_trajectory.size() == 1;
+    const bool isStart = canRestartMap && params_.min_icp_goodness_at_start > 0 &&
+                         !hasMotionModel &&
+                         state_.estimated_trajectory.size() <= MAX_POSES_AT_START;
+    const double minGoodness =
+      isStart ? std::max(params_.min_icp_goodness, params_.min_icp_goodness_at_start)
+              : params_.min_icp_goodness;
+
     std::ostream * rgs = regGateStream();
     const bool gateArmed = params_.max_registration_mahalanobis > 0;
     double regMahalanobis = 0;
@@ -1386,7 +1493,7 @@ void LidarOdometry::processLidarScan(  // NOLINT
              << mrpt::format("%.5f", dRotDeg) << '\t' << mrpt::format("%.4f", maha) << '\t'
              << mrpt::format("%.4f", mahaTrans) << '\t' << mrpt::format("%.4f", impliedSpeed)
              << '\t' << mrpt::format("%.5f", predSigma) << '\t' << mrpt::format("%.5f", icpSigma)
-             << '\t' << (out.goodness >= params_.min_icp_goodness ? 1 : 0) << '\n';
+             << '\t' << (out.goodness >= minGoodness ? 1 : 0) << '\n';
       }
     }
 
@@ -1410,7 +1517,19 @@ void LidarOdometry::processLidarScan(  // NOLINT
     // registration_gate_rejected above: they must not count as a bad ICP,
     // since that would also trip the empty-map bootstrap restart below on a
     // registration whose quality was actually fine.
-    const bool icpQualityGood = out.goodness >= params_.min_icp_goodness;
+    bool icpQualityGood = out.goodness >= minGoodness;
+
+    // This one does count as a bad ICP: over a surface that does not hold some
+    // rotation (e.g. flat ground), the pairings fit whatever the pose is.
+    if (
+      icpQualityGood && rotatesMoreThanGyroscope(
+                          out.found_pose_to_wrt_from.mean, mrpt::Clock::toDouble(scan_ref_time))) {
+      icpQualityGood = false;
+      state_.registration_gyro_rejected++;
+      MRPT_LOG_WARN_FMT(
+        "Registration refused: it turns more than the gyroscope allows, ICP quality %.3f.",
+        out.goodness);
+    }
     const bool icpIsGood = icpQualityGood && registrationPlausible;
 
     if (std::ostream * pds = priorDiagStream(); pds != nullptr) {
@@ -1468,8 +1587,7 @@ void LidarOdometry::processLidarScan(  // NOLINT
         mrpt::Clock::toDouble(this_obs_tim), out.goodness, params_.adaptive_decimation);
     }
 
-    restartFromScratch = !icpQualityGood && state_.estimated_trajectory.size() == 1 &&
-                         params_.local_map_updates.enabled && !state_.map_has_been_loaded;
+    restartFromScratch = !icpQualityGood && isFirstRegistration;
 
     // A registration that is not accepted, either for its low quality or for
     // being refused, must still advance the pose. Freezing it leaves a hole
@@ -1489,17 +1607,21 @@ void LidarOdometry::processLidarScan(  // NOLINT
     }
     recoverFromStallNow =
       params_.stall_recovery.enabled &&
-      state_.consecutive_stalled_scans >= params_.stall_recovery.after_n_scans &&
-      params_.local_map_updates.enabled && !state_.map_has_been_loaded;
+      state_.consecutive_stalled_scans >= params_.stall_recovery.after_n_scans && canRestartMap;
+    // Nor is a map worth keeping whose first scans do not fit together:
+    restartUnreliableStart = !icpQualityGood && isStart && !restartFromScratch;
 
     if (icpIsGood && params_.prior_cov_from_innovation.enabled && in.prior.has_value()) {
       updatePriorInnovationStats(in, icp_result, mrpt::Clock::toDouble(scan_ref_time));
     }
 
     if (icpIsGood) {
+      updateGyroClockCheck(out.found_pose_to_wrt_from.mean, mrpt::Clock::toDouble(scan_ref_time));
+
       state_.last_lidar_pose = out.found_pose_to_wrt_from;
       state_.last_lidar_pose_stamp = mrpt::Clock::toDouble(scan_ref_time);
       state_.last_registered_lidar_pose = state_.last_lidar_pose.mean;
+      state_.last_registered_lidar_pose_stamp = state_.last_lidar_pose_stamp;
       if (params_.prior_cov_from_innovation.enabled) {
         state_.prior_innovation_anchor = state_.last_lidar_pose;
         state_.prior_innovation_anchor_stamp = state_.last_lidar_pose_stamp;
@@ -1532,6 +1654,13 @@ void LidarOdometry::processLidarScan(  // NOLINT
 
     if (icpIsGood) {
       // Good ICP, update state estimation filter with new data from ICP:
+
+      if (startsAfterGap) {
+        // The estimator knows nothing of the motion in the gap: do not let it join both sides,
+        // whether the start of the registration was a place found in the map or not.
+        resetNavStateMotion();
+        restartPlausibilityCheck();
+      }
 
       // Skip during post-relocalization, except its last step (unless it is
       // also the first one): the next scan already takes its initial guess
@@ -1598,6 +1727,10 @@ void LidarOdometry::processLidarScan(  // NOLINT
     // written in the frame that is about to be replaced.
     applyMapFrameRelevel();
 
+    if (icpIsGood) {
+      updateRayCorrection(sf, fullCloudForVizAndPublish, scan_ref_time);
+    }
+
     // Update for stats in CSV format:
     {
       auto lckImu = mrpt::lockHelper(imu_state_mtx_);
@@ -1626,7 +1759,7 @@ void LidarOdometry::processLidarScan(  // NOLINT
           "[LidarOdometry] pathStep=%zu timestamp=%s goodness=%.3f minRequired=%.3f "
           "iters=%u termReason=%s isGood=%d adapt_thres_sigma=%.4f consecutive_bad=%d\n",
           state_.estimated_trajectory.size(), mrpt::system::dateTimeToString(this_obs_tim).c_str(),
-          out.goodness, params_.min_icp_goodness, out.icp_iterations,
+          out.goodness, minGoodness, out.icp_iterations,
           mrpt::typemeta::enum2str(icp_result.terminationReason).c_str(), icpIsGood ? 1 : 0,
           state_.adapt_thres_sigma, state_.consecutive_bad_icps);
       }
@@ -1769,37 +1902,46 @@ void LidarOdometry::processLidarScan(  // NOLINT
         const auto nFinal = state_.kf_decider_local_map->size();
         MRPT_LOG_DEBUG_STREAM("removeAllFartherThan: " << nInit << " => " << nFinal << " KFs");
 
-        if (state_.kf_decider_between_keyframes) {
-          state_.kf_decider_between_keyframes->removeAllFartherThan(
+        for (auto & decider : state_.kf_decider_between_keyframes) {
+          decider.removeAllFartherThan(
             lidarPoseInWorld, params_.local_map_updates.max_distance_to_keep_keyframes);
         }
       }
     }
 
-    // Optional insertions between keyframes, with their own distance policy,
-    // measured against the scans inserted by either pipeline:
-    if (!state_.obs2map_merge_between_keyframes.empty()) {
-      const auto & bkOpts = params_.local_map_updates.between_keyframes.value();
-      if (!state_.kf_decider_between_keyframes) {
-        state_.kf_decider_between_keyframes.emplace(bkOpts);
+    // Optional insertions between keyframes, each pipeline with its own
+    // distance policy, measured against the keyframes and its own scans:
+    const auto & bkAllOpts = params_.local_map_updates.between_keyframes;
+    if (state_.kf_decider_between_keyframes.empty()) {
+      for (const auto & opts : bkAllOpts) {
+        state_.kf_decider_between_keyframes.emplace_back(opts);
       }
-      auto & bkDecider = *state_.kf_decider_between_keyframes;
+    }
+    for (size_t i = 0; i < state_.obs2map_merge_between_keyframes.size(); i++) {
+      const auto & bkOpts = bkAllOpts.at(i);
+      auto & bkDecider = state_.kf_decider_between_keyframes.at(i);
       if (updateLocalMap) {
         bkDecider.insert(lidarPoseInWorld, obsTimestamp);
-      } else {
-        // The keyframe conditions, with the other distance test:
-        // clang-format off
-        updateBetweenKeyframes =
-          (icpIsGood &&
-           params_.local_map_updates.enabled &&
-           hasMotionModel &&
-           !mapFrozenPostReloc &&
-           bkDecider.check(bkOpts, lidarPoseInWorld, obsTimestamp).create
-           );
-        // clang-format on
-        if (updateBetweenKeyframes) {
-          bkDecider.insert(lidarPoseInWorld, obsTimestamp);
-        }
+        continue;
+      }
+      if (state_.obs2map_merge_between_keyframes.at(i).empty()) {
+        continue;
+      }
+      if (feedsKeyframeMap(state_.obs2map_merge_between_keyframes.at(i), *state_.local_map)) {
+        MRPT_LOG_ONCE_INFO(
+          "Nothing is inserted between keyframes into a mola::KeyframePointCloudMap, since each "
+          "insertion would be one more keyframe.");
+        continue;
+      }
+      // The keyframe conditions, with the other distance test. An empty decider
+      // accepts any pose, so the distance that means never is tested apart:
+      if (
+        icpIsGood && params_.local_map_updates.enabled && hasMotionModel && !mapFrozenPostReloc &&
+        bkOpts.min_translation_between_keyframes <
+          Parameters::MapUpdateOptions::NEVER_BETWEEN_KEYFRAMES &&
+        bkDecider.check(bkOpts, lidarPoseInWorld, obsTimestamp).create) {
+        bkDecider.insert(lidarPoseInWorld, obsTimestamp);
+        updateBetweenKeyframes.push_back(i);
       }
     }
 
@@ -1842,23 +1984,46 @@ void LidarOdometry::processLidarScan(  // NOLINT
   // If this was a bad ICP, and we just started with an empty map, re-start again.
   // Do NOT restart if a starting map was loaded (from start-up config, or via
   // a runtime map_load() service call): that would wipe the loaded map.
+  if (restartFromScratch || recoverFromStallNow || restartUnreliableStart) {
+    // The motion of the refused scans will be missing between the poses before
+    // and after:
+    auto lckImu = mrpt::lockHelper(imu_state_mtx_);
+    if (state_.initial_level_check) {
+      state_.initial_level_check->clear_poses();
+    }
+  }
+  if (restartFromScratch || restartUnreliableStart) {
+    // Nor are the keyframes of the refused map to be kept. Nothing was loaded,
+    // so all of them are:
+    auto lckSM = mrpt::lockHelper(state_simplemap_mtx_);
+    state_.reconstructed_simplemap.clear();
+    state_.kf_decider_simplemap.reset();
+  }
   if (restartFromScratch) {
     restartLocalMapFromScratch();
     updateLocalMap = false;
-    updateBetweenKeyframes = false;
+    updateBetweenKeyframes.clear();
   }
 
-  if (recoverFromStallNow) {
-    recoverFromStall();
+  if (recoverFromStallNow || restartUnreliableStart) {
+    if (recoverFromStallNow) {
+      recoverFromStall();
+    } else {
+      MRPT_LOG_WARN_FMT(
+        "The first scans do not fit well (ICP quality %.3f), re-starting the local map",
+        state_.last_icp_quality);
+      restartLocalMapAtLastPose();
+    }
     updateLocalMap = false;
-    updateBetweenKeyframes = false;
+    updateBetweenKeyframes.clear();
     updateSimpleMap = false;
   }
 
   // Stage 3: a new keyframe into the local map, or a top-up of some of its
   // layers between keyframes:
-  if (updateBetweenKeyframes) {
-    insertScanIntoLocalMap(sf, *observation, scan_ref_time, state_.obs2map_merge_between_keyframes);
+  for (const size_t i : updateBetweenKeyframes) {
+    insertScanIntoLocalMap(
+      sf, *observation, scan_ref_time, state_.obs2map_merge_between_keyframes.at(i));
   }
   if (updateLocalMap) {
     insertScanIntoLocalMap(sf, *observation, scan_ref_time, state_.obs2map_merge);
@@ -2047,6 +2212,7 @@ std::optional<LidarOdometry::PreprocessedScan> LidarOdometry::preprocessScan(
   // LocalMapScanCallback consumers keep the pointer and read it later.
   mrpt::maps::CPointsMap::Ptr fullCloudForVizAndPublish;
 
+  uint64_t withoutDeskewBefore = cloudsWithoutDeskew_locked();
   applyObservationFilters(*observation, use_early_deskew, fullCloudForVizAndPublish);
 
   // A scan that left almost nothing to register, e.g. because the sensor
@@ -2065,6 +2231,7 @@ std::optional<LidarOdometry::PreprocessedScan> LidarOdometry::preprocessScan(
         }
         state_.parameter_source.realize();
       }
+      withoutDeskewBefore = cloudsWithoutDeskew_locked();
       applyObservationFilters(*observation, use_early_deskew, fullCloudForVizAndPublish);
       state_.sparse_scan_refilters++;
 
@@ -2075,6 +2242,25 @@ std::optional<LidarOdometry::PreprocessedScan> LidarOdometry::preprocessScan(
         params_.sparse_scan_refilter.check_layer_name.c_str(),
         params_.sparse_scan_refilter.minimum_point_count, *radius, radiusBefore);
     }
+  }
+
+  // Counted here because the warning of the filter is throttled:
+  const bool motionNotFound = cloudsWithoutDeskew_locked() > withoutDeskewBefore;
+  if (motionNotFound) {
+    state_.scans_without_deskew++;
+  }
+
+  // Scans taken while turning are less reliable if not de-skewed with an IMU, so
+  // a pipeline may feed the map less often with them:
+  {
+    // The final pass is only for the keyframes:
+    const bool usesImu = deskewsWithImu(state_.pc_deskew) || deskewsWithImu(state_.pc_filter1) ||
+                         deskewsWithImu(state_.pc_filter2);
+    const bool deskewedWithImu =
+      usesImu && !motionNotFound && hasPointTimes(observationRawForViz, "raw");
+    auto lckImu = mrpt::lockHelper(imu_state_mtx_);
+    state_.parameter_source.updateVariable("DESKEW_WITHOUT_IMU", deskewedWithImu ? 0 : 1);
+    state_.parameter_source.realize();
   }
 
   // Update sensor max range from the obs map layers:
@@ -2145,6 +2331,7 @@ void LidarOdometry::startMapAtFirstScan(
   state_.last_lidar_pose = initPose;
   state_.last_lidar_pose_stamp = mrpt::Clock::toDouble(scan_ref_time);
   state_.last_registered_lidar_pose = state_.last_lidar_pose.mean;
+  state_.last_registered_lidar_pose_stamp = state_.last_lidar_pose_stamp;
   if (params_.prior_cov_from_innovation.enabled) {
     state_.prior_innovation_anchor = initPose;
     state_.prior_innovation_anchor_stamp = state_.last_lidar_pose_stamp;
@@ -2185,9 +2372,9 @@ void LidarOdometry::restartLocalMapFromScratch()
   MRPT_LOG_WARN("Bad first ICP, re-starting from scratch with a new local map");
 }
 
-std::optional<mrpt::math::CMatrixDouble33> LidarOdometry::gyroAttitudeAtLocked(const double t) const
+std::optional<mrpt::math::CMatrixDouble33> LidarOdometry::gyroAttitudeAtLocked(
+  const double t, const std::deque<MethodState::GyroAttitude> & buf) const
 {
-  const auto & buf = state_.gyro_attitude;
   if (
     buf.empty() || t < buf.front().stamp ||
     t > buf.back().stamp + params_.gyro_rotation_prior.max_reading_gap) {
@@ -2260,6 +2447,208 @@ void LidarOdometry::updatePriorInnovationStats(
 #endif
 }
 
+GyroClockCheck::Verdict LidarOdometry::gyroRotationPriorVerdict() const
+{
+  const auto & gp = params_.gyro_rotation_prior;
+  if (!gp.enabled) {
+    return GyroClockCheck::Verdict::WrongClock;
+  }
+  if (!gp.check_clock) {
+    return GyroClockCheck::Verdict::SharedClock;
+  }
+  return state_.gyro_clock_check.has_value() ? state_.gyro_clock_check->verdict()
+                                             : GyroClockCheck::Verdict::Undecided;
+}
+
+bool LidarOdometry::rotatesMoreThanGyroscope(
+  const mrpt::poses::CPose3D & newPose, const double scanTime) const
+{
+  // [s] The readings considered around the interval, for any likely delay
+  // between both clocks.
+  constexpr double MARGIN = 1.0;
+
+  const auto & gp = params_.gyro_rotation_prior;
+  if (
+    gp.max_excess_rotation_deg <= 0 || !state_.last_registered_lidar_pose ||
+    !state_.last_registered_lidar_pose_stamp ||
+    // Its readings of a turn may come long after the scan (or it is disabled):
+    gyroRotationPriorVerdict() == GyroClockCheck::Verdict::WrongClock) {
+    return false;
+  }
+  const double t0 = *state_.last_registered_lidar_pose_stamp;
+  const double dt = scanTime - t0;
+  if (dt <= 0 || dt > gp.max_interval) {
+    return false;
+  }
+
+  double slowest = std::numeric_limits<double>::max();
+  double fastest = 0;
+  {
+    auto lckImu = mrpt::lockHelper(imu_state_mtx_);
+    const auto & buf = state_.gyro_attitude;
+    if (buf.empty() || buf.front().stamp > t0 || buf.back().stamp < scanTime - gp.max_reading_gap) {
+      return false;
+    }
+    for (const auto & s : buf) {
+      if (s.stamp >= t0 - MARGIN && s.stamp <= scanTime + MARGIN) {
+        slowest = std::min(slowest, s.w.norm());
+        fastest = std::max(fastest, s.w.norm());
+      }
+    }
+  }
+  // Without any noise, it is not a working gyroscope:
+  if (slowest >= fastest) {
+    return false;
+  }
+
+  const auto R = (newPose - *state_.last_registered_lidar_pose).getRotationMatrix();
+  return mrpt::poses::Lie::SO<3>::log(R).norm() >
+         fastest * dt + mrpt::DEG2RAD(gp.max_excess_rotation_deg);
+}
+
+bool LidarOdometry::gyroRotationDependsOnClock(
+  const double t0, const double t1, const double tolerance) const
+{
+  // [s] Delays up to this one between both clocks, and step between them.
+  constexpr double MAX_DELAY = 1.0;
+  constexpr double DELAY_STEP = 0.02;
+
+  auto lckImu = mrpt::lockHelper(imu_state_mtx_);
+  const auto & buf = state_.raw_gyro_attitude;
+
+  // A gyroscope that lags does not show yet a motion that has just started, but
+  // the last scan does:
+  {
+    const auto & last = state_.gyro_clock_last_rotation;
+    if (!last) {
+      return true;
+    }
+    const auto R0 = gyroAttitudeAtLocked(last->t0, state_.gyro_attitude);
+    const auto R1 = gyroAttitudeAtLocked(last->t1, state_.gyro_attitude);
+    if (!R0 || !R1) {
+      return true;
+    }
+    const mrpt::math::CMatrixDouble33 error(
+      R1->asEigen().transpose() * R0->asEigen() * last->R.asEigen());
+    if (mrpt::poses::Lie::SO<3>::log(error).norm() > 2 * tolerance) {
+      return true;
+    }
+  }
+
+  std::optional<mrpt::math::CMatrixDouble33> atStamps;
+  for (int i = 0; i * DELAY_STEP <= MAX_DELAY; i++) {
+    const auto R0 = gyroAttitudeAtLocked(t0 - i * DELAY_STEP, buf);
+    const auto R1 = gyroAttitudeAtLocked(t1 - i * DELAY_STEP, buf);
+    if (!R0 || !R1) {
+      return true;
+    }
+    const mrpt::math::CMatrixDouble33 R(R0->asEigen().transpose() * R1->asEigen());
+    if (!atStamps) {
+      atStamps = R;
+      continue;
+    }
+    const mrpt::math::CMatrixDouble33 change(atStamps->asEigen().transpose() * R.asEigen());
+    if (mrpt::poses::Lie::SO<3>::log(change).norm() > tolerance) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void LidarOdometry::updateGyroClockCheck(
+  const mrpt::poses::CPose3D & newPose, const double scanTime)
+{
+  // [s] Longer intervals mix too much motion to tell the delay.
+  constexpr double MAX_SCAN_INTERVAL = 0.25;
+
+  // [s] A rotation waits this long for the readings of the gyroscope.
+  constexpr double MAX_WAIT = 5.0;
+
+  const auto & gp = params_.gyro_rotation_prior;
+  if (!gp.enabled || !gp.check_clock) {
+    return;
+  }
+  if (!state_.gyro_clock_check.has_value()) {
+    GyroClockCheck::Parameters p;
+    p.max_delay = gp.max_clock_delay;
+    state_.gyro_clock_check.emplace(p);
+  }
+  auto & check = *state_.gyro_clock_check;
+  if (check.verdict() != GyroClockCheck::Verdict::Undecided) {
+    return;
+  }
+
+  auto & pending = state_.gyro_clock_pending;
+  state_.gyro_clock_last_rotation.reset();
+  // Between registered poses only: a predicted one may already follow the gyroscope.
+  if (
+    state_.last_registered_lidar_pose_stamp.has_value() &&
+    state_.last_registered_lidar_pose.has_value() && state_.step_counter_post_relocalization == 0) {
+    const double t0 = *state_.last_registered_lidar_pose_stamp;
+    if (scanTime > t0 && scanTime - t0 < MAX_SCAN_INTERVAL) {
+      MethodState::ScanRotation s;
+      s.t0 = t0;
+      s.t1 = scanTime;
+      s.R = (newPose - *state_.last_registered_lidar_pose).getRotationMatrix();
+      pending.push_back(s);
+      state_.gyro_clock_last_rotation = s;
+    }
+  }
+
+  while (!pending.empty() && pending.front().t1 < scanTime - MAX_WAIT) {
+    pending.pop_front();
+  }
+
+  // Each rotation waits until the gyroscope covers the largest delay:
+  const auto & delays = check.delays();
+  std::vector<Eigen::Vector3d> gyro(delays.size());
+  while (!pending.empty()) {
+    const auto s = pending.front();
+    bool covered = true;
+    {
+      auto lckImu = mrpt::lockHelper(imu_state_mtx_);
+      const auto & buf = state_.raw_gyro_attitude;
+      if (buf.empty() || buf.back().stamp < s.t1 + delays.back()) {
+        break;
+      }
+      for (size_t i = 0; i < delays.size() && covered; i++) {
+        const auto R0 = gyroAttitudeAtLocked(s.t0 + delays[i], buf);
+        const auto R1 = gyroAttitudeAtLocked(s.t1 + delays[i], buf);
+        if (!R0 || !R1) {
+          covered = false;
+          continue;
+        }
+        gyro[i] = mrpt::poses::Lie::SO<3>::log(
+                    mrpt::math::CMatrixDouble33(R0->asEigen().transpose() * R1->asEigen()))
+                    .asEigen();
+      }
+    }
+    pending.pop_front();
+    if (covered) {
+      check.add(mrpt::poses::Lie::SO<3>::log(s.R).asEigen(), gyro, s.t1 - s.t0);
+    }
+  }
+
+  if (check.verdict() == GyroClockCheck::Verdict::Undecided) {
+    return;
+  }
+  pending.clear();
+  if (check.verdict() == GyroClockCheck::Verdict::SharedClock) {
+    MRPT_LOG_INFO_FMT(
+      "Gyroscope rotation prior: the LiDAR and gyroscope clocks agree within %.0f ms (best "
+      "delay: %+.0f ms). In full use from now on.",
+      1e3 * gp.max_clock_delay, 1e3 * check.best_delay());
+  } else {
+    const double delay = check.best_delay();
+    const bool atLimit = std::abs(delay) > check.delays().back() - 1e-3;
+    MRPT_LOG_WARN_FMT(
+      "Gyroscope rotation prior NOT used: the gyroscope and LiDAR stamps disagree by %s %+.0f ms. "
+      "Scans are also de-skewed with the wrong part of the IMU signal: correct the stamps of one "
+      "of the two sensors.",
+      atLimit ? "at least" : "about", 1e3 * delay);
+  }
+}
+
 bool LidarOdometry::applyGyroRotationPrior(ICP_Input & in, const double scanTime)
 {
   const auto & gp = params_.gyro_rotation_prior;
@@ -2272,10 +2661,20 @@ bool LidarOdometry::applyGyroRotationPrior(ICP_Input & in, const double scanTime
   std::optional<mrpt::math::CMatrixDouble33> R1;
   {
     auto lckImu = mrpt::lockHelper(imu_state_mtx_);
-    R0 = gyroAttitudeAtLocked(t0);
-    R1 = gyroAttitudeAtLocked(scanTime);
+    R0 = gyroAttitudeAtLocked(t0, state_.gyro_attitude);
+    R1 = gyroAttitudeAtLocked(scanTime, state_.gyro_attitude);
   }
   if (!R0 || !R1) {
+    return false;
+  }
+
+  const double sigma = mrpt::DEG2RAD(gp.sigma_deg + gp.sigma_deg_per_s * dt);
+
+  // Until the clocks are checked, only what does not depend on them (at rest, or
+  // in a steady turn):
+  if (
+    gyroRotationPriorVerdict() == GyroClockCheck::Verdict::Undecided &&
+    gyroRotationDependsOnClock(t0, scanTime, sigma)) {
     return false;
   }
 
@@ -2298,7 +2697,6 @@ bool LidarOdometry::applyGyroRotationPrior(ICP_Input & in, const double scanTime
 
   // Rotation block of the information, in the SE(3) tangent of the mean
   // (indices 3-5, see IcpPrior.h), replaced by the gyroscope's:
-  const double sigma = mrpt::DEG2RAD(gp.sigma_deg + gp.sigma_deg_per_s * dt);
   for (int i = 0; i < 6; i++) {
     for (int j = 3; j < 6; j++) {
       in.prior->cov_inv(i, j) = 0;
@@ -2427,6 +2825,7 @@ void LidarOdometry::resetNavState()
   state_.navstate_fuse->reset();
   // Its twist at an earlier fused scan is no longer available:
   state_.last_fused_scan_ref_time.reset();
+  state_.bend_meter.breakPath();
   restartPlausibilityCheck();
 }
 
@@ -2445,7 +2844,13 @@ void LidarOdometry::recoverFromStall()
     "Registration stalled for %u scans without a usable prediction: restarting the local map "
     "at the last %s pose and resetting the state estimator",
     state_.consecutive_stalled_scans, atLastPose ? "output" : "registered");
+  restartLocalMapAtLastPose();
+  state_.stall_recoveries++;
+}
 
+void LidarOdometry::restartLocalMapAtLastPose()
+{
+  const bool atLastPose = params_.stall_recovery.restart_at_last_pose;
 #if defined(MOLA_LO_HAS_LOCAL_MAP_REBUILD)
   invalidateLocalMapRebuild();
 #endif
@@ -2462,7 +2867,7 @@ void LidarOdometry::recoverFromStall()
                           ? state_.last_lidar_pose.mean
                           : state_.last_registered_lidar_pose.value_or(state_.last_lidar_pose.mean);
   state_.kf_decider_local_map.reset();
-  state_.kf_decider_between_keyframes.reset();
+  state_.kf_decider_between_keyframes.clear();
 
   // The estimator may hold a diverged state. The trajectory goes on in the
   // same frame, so an estimator that can keep its frames does:
@@ -2473,7 +2878,31 @@ void LidarOdometry::recoverFromStall()
   state_.adapt_thres_sigma = 0;
   state_.consecutive_bad_icps = 0;
   state_.consecutive_stalled_scans = 0;
-  state_.stall_recoveries++;
+}
+
+void LidarOdometry::createMissingLocalMapLayers()
+{
+  // An empty map gets all its layers with its first scan.
+  if (state_.local_map->empty()) {
+    return;
+  }
+  // The first one is the main map: without it there is nothing to register
+  // against, and that has to be an error.
+  for (size_t i = 1; i < state_.local_map_generators.size(); i++) {
+    const auto & generator = state_.local_map_generators[i];
+    const auto & layer = generator->params.target_layer;
+    if (state_.local_map->layers.count(layer) != 0) {
+      continue;
+    }
+    auto lckMapContents = mrpt::lockHelper(local_map_content_mtx_);
+    if (generator->createTargetLayerIfNeeded(*state_.local_map)) {
+      state_.mark_local_map_as_updated();
+      MRPT_LOG_WARN_STREAM(
+        "The loaded local map has no layer '"
+        << layer << "', which this pipeline uses: it starts empty. Was the map saved with another "
+        << "pipeline?");
+    }
+  }
 }
 
 void LidarOdometry::insertScanIntoLocalMap(
@@ -2639,6 +3068,14 @@ mp2p_icp::metric_map_t::Ptr LidarOdometry::observationFromRawSensor(
     ProfilerEntry tlePto(profiler_, "onLidar.0.point_time_outliers");
     const auto pto = rejectPointTimeOutliers(*o, *obsTrg);
     tlePto.stop();
+    if (state_.ray_correction_sizer && !state_.lidar_has_rings) {
+      for (const auto * points : pointCloudLayers(*obsTrg)) {
+        if (const auto r = hasFixedElevations(*points, o->getSensorPose()); r) {
+          state_.lidar_has_rings = r;
+        }
+      }
+    }
+    applyRayCorrectionTo(*obsTrg, *o, state_.ray_correction);
     if (pto.rejected > 0) {
       state_.point_time_outlier_scans++;
       state_.point_time_outlier_points += pto.rejected;
@@ -2856,8 +3293,6 @@ void LidarOdometry::appendKeyframeMetadataObs(
   mrpt::obs::CSensoryFrame & keyframe_obs, const mrpt::Clock::time_point & scan_ref_time,
   const mp2p_icp::metric_map_t & observation)
 {
-  using namespace std::string_literals;
-
   // The keyframe metadata (see the "MOLA keyframe metadata" docs page):
   mrpt::containers::yaml kf_metadata = mrpt::containers::yaml::Map();
   std::optional<mrpt::math::TBoundingBoxf> bbox;
@@ -2869,8 +3304,8 @@ void LidarOdometry::appendKeyframeMetadataObs(
     }
   }
   if (bbox) {
-    kf_metadata["frame_bbox_min"] = "'"s + bbox->min.asString() + "'"s;
-    kf_metadata["frame_bbox_max"] = "'"s + bbox->max.asString() + "'"s;
+    kf_metadata["frame_bbox_min"] = yamlVectorString(bbox->min.asString());
+    kf_metadata["frame_bbox_max"] = yamlVectorString(bbox->max.asString());
   }
 
   // Store local velocity buffer in the KF metadata so it is possible to deskew
@@ -2894,7 +3329,7 @@ void LidarOdometry::appendKeyframeMetadataObs(
     auto lckImu = mrpt::lockHelper(imu_state_mtx_);
     if (state_.map_gravity.applied_relevel.has_value()) {
       kf_metadata["map_frame_relevel_rotation"] =
-        "'"s + state_.map_gravity.applied_relevel->asString() + "'"s;
+        yamlVectorString(state_.map_gravity.applied_relevel->asString());
     }
   }
 
