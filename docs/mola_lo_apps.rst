@@ -203,9 +203,11 @@ see :ref:`supported_datasets`.
 ------------------------------
 
 - ``MOLA_ODOMETRY_PIPELINE_YAML`` (Default: the installed ``lidar3d-default.yaml``,
-  which is a symlink to :ref:`lidar3d-gicp.yaml <mola_3d_gicp_pipeline>`): set it to
+  which is a symlink to :ref:`lidar3d-gicp-dual-cells.yaml <mola_3d_dual_pipeline>`): set it to
   override the default pipeline and experiment with custom MOLA-LO systems described
   through a modified YAML file. See :ref:`the available pipelines <mola_icp_pipelines_summary>`.
+  The launchers of KITTI, KITTI-360, Paris-LuCo and rawlogs, for LiDAR alone, default to
+  :ref:`lidar3d-gicp.yaml <mola_3d_gicp_pipeline>` instead.
   For example, to use the 3D-NDT pipeline:
 
   .. code-block:: bash
@@ -216,6 +218,18 @@ see :ref:`supported_datasets`.
 
 - ``MOLA_WITH_GUI`` (Default: ``true``): set to ``false`` to run a ``mola-lo-gui-*``
   launcher headless, e.g. over ssh or in a batch job.
+
+- ``MOLA_OFFLINE_REPLAY`` (Default: ``false``), or the ``--offline-replay`` flag
+  after the dataset arguments: every scan is processed, in order, never faster
+  than the playback rate. The launcher then also defaults
+  ``MOLA_ASYNC_BACKEND``, ``MOLA_DROP_STALE_SCANS`` and
+  ``MOLA_INCREMENTAL_MAP_ASYNC_REBUILD`` to ``false``, and
+  ``MOLA_INPUT_RAWLOG_READ_ALL_FIRST`` to ``true``, so the trajectory is the
+  same as the matching ``mola-lo-cli-*`` launcher's, as long as each dataset
+  entry carries at most one LiDAR, IMU, GNSS or odometry observation, as in
+  rosbags (for entries grouping several, the offline CLI passes the odometry
+  only the first, LiDAR first). Needs MOLA newer than 3.8.0: an older
+  ``mola-cli`` has no offline replay. Not available for the Ouster launchers.
 
 - ``MOLA_GUI_MODULE`` (Default: ``mola::MolaVizImGui``): selects the
   :ref:`visualizer backend <mola_lo_gui_visualizer_selection>`.
