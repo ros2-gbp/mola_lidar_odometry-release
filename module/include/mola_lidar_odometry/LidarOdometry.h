@@ -22,6 +22,12 @@
 
 // MOLA interfaces:
 #include <mola_kernel/id.h>  // INVALID_ID
+#if __has_include(<mola_kernel/utils/OfflineReplay.h>)
+#include <mola_kernel/interfaces/BusyStatusProvider.h>
+/** Feature macro: mola::OfflineReplay and mola::BusyStatusProvider exist, and
+ *  LidarOdometry implements the latter. */
+#define MOLA_LO_HAS_OFFLINE_REPLAY 1
+#endif
 #include <mola_kernel/interfaces/DiagnosticsProvider.h>
 #include <mola_kernel/interfaces/FrontEndBase.h>
 #include <mola_kernel/interfaces/LocalizationSourceBase.h>
@@ -47,6 +53,7 @@
 #include <mola_imu_preintegration/ImuInitialCalibrator.h>
 #include <mola_imu_preintegration/MapGravityEstimator.h>
 #include <mola_lidar_odometry/AdaptiveDecimation.h>
+#include <mola_lidar_odometry/GyroClockCheck.h>
 #include <mola_lidar_odometry/ImuScanSync.h>
 #include <mola_lidar_odometry/InitialLevelCheck.h>
 #include <mola_lidar_odometry/KeyframeAttachments.h>
@@ -54,6 +61,9 @@
 #include <mola_lidar_odometry/MapFrameRelevel.h>
 #include <mola_lidar_odometry/PointTimeOutlierFilter.h>
 #include <mola_lidar_odometry/PriorInnovation.h>
+#include <mola_lidar_odometry/RayCorrection.h>
+#include <mola_lidar_odometry/RayCorrectionSizer.h>
+#include <mola_lidar_odometry/RayCorrectionTracker.h>
 
 // MP2P_ICP
 #include <mp2p_icp/ICP.h>
@@ -123,7 +133,12 @@ class LidarOdometry : public mola::FrontEndBase,
                       public mola::MapSourceBase,
                       public mola::MapServer,
                       public mola::Relocalization,
+#if defined(MOLA_LO_HAS_OFFLINE_REPLAY)
+                      public mola::DiagnosticsProvider,
+                      public mola::BusyStatusProvider
+#else
                       public mola::DiagnosticsProvider
+#endif
 {
   DEFINE_MRPT_OBJECT(LidarOdometry, mola)
 
@@ -298,6 +313,18 @@ public:
      */
     double observation_radius_quantile = 1.0;
 
+    /** If >0, the radius of a scan is at most this many times the 99.9 %
+     * quantile of its point norms: a few stray returns, much farther than the
+     * rest of the scan, do not set the scale of the scene, while scenes whose
+     * returns thin out gradually keep their farthest one. 0: off. */
+    double observation_radius_outlier_ratio = 0.0;
+
+    /** The scan layer whose points define the radius. Empty, or for a scan
+     * without it: the first one with points, by name. To be set if a pipeline
+     * adds layers that sort before the one that its parameters were tuned for:
+     * the denser a layer, the farther its farthest point. */
+    std::string observation_radius_layer;
+
     /** Cap on how many points are sampled to evaluate
      * `observation_radius_quantile`. The quantile needs a distribution, not
      * every point; a strided sample of a few thousand from a 60k-point scan
@@ -327,6 +354,31 @@ public:
       void initialize(const Yaml & cfg);
     };
     SparseScanRefilter sparse_scan_refilter;
+
+    /** Correction of all the LiDAR points, before the de-skew: an offset of the
+     * range against the range, and one of the elevation. None by default. With
+     * several LiDARs, all get the same. Optionally, it is learned from the
+     * ground while running: see RayCorrectionTracker. */
+    struct RayCorrectionParameters : public RayCorrection
+    {
+      enum class Learn : uint8_t
+      {
+        Off = 0,
+        ReadOnly,  //!< The correction is computed and logged, but not applied
+        On         //!< It replaces the given one, once there is a clear reading
+      };
+      Learn learn = Learn::Off;
+
+      /** Adjust the size of what is learned with gravity: see RayCorrectionSizer.
+       * It needs an IMU. */
+      bool size_from_gravity = false;
+
+      /** If not empty, a text file with one row per decision. */
+      std::string log_file;
+
+      void initialize(const Yaml & cfg);
+    };
+    RayCorrectionParameters ray_correction;
 
     /** If enabled (slower), vehicle twist will be optimized during ICP
          *  enabling better and more robust odometry in high dynamics motion.
@@ -429,14 +481,27 @@ public:
              */
       bool load_map_after_gui_init = false;
 
-      /** Keyframe policy of the optional `insert_observation_between_keyframes`
+      /** Keyframe policy of each optional `insert_observation_between_keyframes`
              * pipeline, which tops up some local map layers between keyframes
              * (e.g. a map of cell statistics, whose update is cheap). YAML
-             * subsection `between_keyframes`, required with that pipeline.
-             * Its distances are measured against the scans inserted by either
-             * pipeline (the nearest one, unless measure_from_last_kf_only).
+             * subsection `between_keyframes`, required with that pipeline; more
+             * pipelines and policies take the consecutive suffixes `_2`, `_3`...
+             * The distances of each are measured against the keyframes and the
+             * scans inserted by that pipeline (the nearest one, unless
+             * measure_from_last_kf_only). A pipeline does not act while its
+             * minimum translation is NEVER_BETWEEN_KEYFRAMES or more.
+             *
+             * A deque, not a vector: the parameter source keeps the address of
+             * each distance, so a policy must not move when more are read.
              */
-      std::optional<mola::KeyframeDecisionOptions> between_keyframes;
+      std::deque<mola::KeyframeDecisionOptions> between_keyframes;
+
+      /// See between_keyframes [m]
+      static constexpr double NEVER_BETWEEN_KEYFRAMES = 1e6;
+
+      /// The keys `base`, `base_2`, `base_3`... of a YAML map. Null ones count
+      /// as missing, and any other after a missing one is an error.
+      static std::vector<std::string> numberedKeys(const Yaml & c, const std::string & base);
 
       void initialize(const Yaml & c, Parameters & parent);
     };
@@ -446,6 +511,25 @@ public:
     /** Minimum ICP "goodness" (in the range [0,1]) for a new KeyFrame to be
          * accepted during regular lidar odometry & mapping */
     double min_icp_goodness = 0.4;
+
+    /** The same, if larger, for the first registrations of a new map, until there is
+         * a motion model or ten poses. All the map ahead depends on them, while
+         * starting it again with the next scan costs little. 0: min_icp_goodness.
+         * If it is the very first one that fails, the trajectory begins again too. */
+    double min_icp_goodness_at_start = 0;
+
+    /** Minimum ICP iterations for the scans without a motion model (e.g. after a hole
+         * in the recording), whose first guess may be far away. 0: the same as
+         * in the rest of scans. Not used if `icp_settings_without_vel` is
+         * defined, which has its own number. */
+    uint32_t max_icp_iterations_without_motion_model = 0;
+
+    /** For the scans without a motion model, use the first ICP matcher only.
+         * For pipelines whose other matchers need a first guess closer than the
+         * motion between two scans, e.g. those against the cells of a map: a few
+         * wrong pairings with a high weight would hold the scan where it starts.
+         * Not used if `icp_settings_without_vel` is defined. */
+    bool only_first_matcher_without_motion_model = false;
 
     /** Multiplies the information matrix of the pose prior handed to the ICP
          * solver. The prior contributes ONE residual against as many residuals
@@ -548,6 +632,9 @@ public:
       /// Show the (decimated) underlying local map used to register observations
       /// to (less dense than `show_last_deskewed_observations_decay`).
       bool show_localmap = false;
+      /// Layers of the local map not to be drawn, separated by commas. Drawing one
+      /// copies it, while the map cannot be updated.
+      std::string local_map_hidden_layers;
       float local_map_point_size = 3.0f;
       bool local_map_render_voxelmap_free_space = false;
       /// Hide points seen from behind (local map, current and deskewed
@@ -902,6 +989,11 @@ public:
       /// 0 waits indefinitely for a quiet window.
       double imu_initial_calibration_dispersion_timeout = 3.0;
 
+      /// If no IMU sample arrives within this long [s, in sensor time from the first LiDAR
+      /// scan], give up on the initial Pitch & Roll and start at `fixed_initial_pose`, as
+      /// InitLocalization::FixedPose does. 0 (default) waits for the IMU indefinitely.
+      double imu_initial_calibration_no_imu_timeout = 0;
+
       /// After the initial pitch & roll were taken from the IMU, measure over this many seconds
       /// of odometry how tilted the map frame came out (see mola::InitialLevelCheck): the
       /// accelerometer average is also tilted by any acceleration of the platform during it,
@@ -1023,6 +1115,27 @@ public:
         /// whose noise would be taken as motion. Empty (default) or "none":
         /// the vehicle is assumed still during the search.
         std::string motion_odometry_sensor_label;
+
+        /// Also search for the pose of a scan that comes after a gap in the
+        /// scans, if the state estimator has no usable prediction for it (e.g.
+        /// all the sensors stopped, or for longer than it can predict): in the
+        /// local map, around the last pose. The result is only the start of
+        /// the regular registration of that scan. The motion of the state
+        /// estimator starts again there. It does not depend on `enabled` above.
+        bool after_gap = false;
+
+        /// Gaps shorter than this are not searched
+        double after_gap_min_time = 0.3;  // [s]
+
+        /// What the platform can do in the gap, for the size of the region:
+        /// yaw rate (not used if the gyroscope measured the rotation), and
+        /// change of speed (mean over the gap)
+        double after_gap_max_yaw_rate_deg = 60.0;  // [deg/s]
+        double after_gap_speed_change = 1.0;       // [m/s]
+
+        /// A larger region is not searched, and the registration starts at
+        /// the last pose, as without this option
+        double after_gap_max_half_width_xy = 50.0;  // [m]
 
         void initialize(const Yaml & c);
       };
@@ -1164,9 +1277,10 @@ public:
      * IMU accelerations between two scans, rotated with the odometry attitude
      * and without gravity, give the velocity change of the vehicle. If the
      * predicted speed changes by more than that, plus this margin times the
-     * interval, the prediction is not used and the estimator is reset.
-     * Needs an IMU; 0 disables the check. */
-    double motion_model_max_extra_acceleration = 10.0;
+     * interval, the prediction is not used and the estimator is reset. A
+     * reset also discards what a healthy estimator knows, so the margin is
+     * wide. Needs an IMU; 0 disables the check. */
+    double motion_model_max_extra_acceleration = 50.0;
 
     /** [m/s] A state estimator prediction faster than this, or whose pose is
      * farther from the last pose than this speed allows, is never used, not
@@ -1215,6 +1329,16 @@ public:
       double max_reading_gap = 0.1;
       /// [s] Longest interval since the last registered pose to use it.
       double max_interval = 2.0;
+      /// Check that the LiDAR and the gyroscope share a clock (GyroClockCheck.h):
+      /// if not, the prior is not used. Until it is known, it is only used where
+      /// the delay between both does not matter: at rest or in a steady turn.
+      bool check_clock = true;
+      /// [s] Largest delay between both taken as a shared clock.
+      double max_clock_delay = 0.025;
+      /// [deg] A registration that turns, since the last one, this much more than
+      /// the fastest reading around those instants allows is refused, whatever
+      /// its quality (0: off). Not used once its clock is found to be wrong.
+      double max_excess_rotation_deg = 0;
 
       void initialize(const Yaml & cfg);
     };
@@ -1260,7 +1384,17 @@ public:
   /** Algorithm parameters */
   Parameters params_;
 
+  /** True while a LiDAR scan is queued or being processed. Scans held back
+   *  waiting for IMU data do not count: see flushPendingLidarScans(). */
+#if defined(MOLA_LO_HAS_OFFLINE_REPLAY)
+  bool isBusy() const override;
+
+  /** No more input will come: processes the scans held back waiting for IMU
+   *  data (flushPendingLidarScans()). */
+  void onEndOfInput() override;
+#else
   bool isBusy() const;
+#endif
 
   /** Thrown by input checks. The offending observation is dropped with a
    *  throttled error, instead of being a fatal error that stops the odometry.
@@ -1624,15 +1758,32 @@ private:
     /// Protected by state_mtx_.
     std::optional<mrpt::Clock::time_point> last_fused_scan_ref_time;
 
+    /// The correction in use: that of the parameters, or the one learned.
+    /// Protected by state_mtx_, as the estimator.
+    RayCorrection ray_correction;
+    std::optional<RayCorrectionTracker> ray_correction_tracker;
+    std::shared_ptr<std::ofstream> ray_correction_log;
+    std::optional<RayCorrectionSizer> ray_correction_sizer;
+    BendMeter bend_meter;
+    /// Whether the LiDAR has rings, once known.
+    std::optional<bool> lidar_has_rings;
+
     mrpt::poses::CPose3DPDFGaussian last_lidar_pose;  //!< in local map
 
     /// The last pose registered by a good ICP, or where the map started: the
     /// stall recovery restarts here, not at a pose that came from predictions.
     std::optional<mrpt::poses::CPose3D> last_registered_lidar_pose;
+    /// Reference time [s] of the scan of `last_registered_lidar_pose`, if any.
+    std::optional<double> last_registered_lidar_pose_stamp;
 
     /// The instant `last_lidar_pose` refers to [s], if known (the reference
     /// time of the scan it was registered or predicted for).
     std::optional<double> last_lidar_pose_stamp;
+
+    /// global_search.after_gap: running average of the number of points of the
+    /// scans, and how many partial ones have been skipped in a row.
+    double usual_scan_points = 0;
+    int partial_scans_after_gap = 0;
 
     /// Parameters::prior_cov_from_innovation: per-axis running mean of the
     /// squared prior-free innovation rates, in the solver tangent order.
@@ -1736,6 +1887,21 @@ private:
     /// Recent integrated gyroscope attitudes (Parameters::gyro_rotation_prior),
     /// cleared on a gap. Protected by imu_state_mtx_.
     std::deque<GyroAttitude> gyro_attitude;
+    /// The same without removing the bias, for GyroRotationPrior::check_clock.
+    std::deque<GyroAttitude> raw_gyro_attitude;
+
+    /// Rotation between two registered scans, not compared with the gyroscope yet.
+    struct ScanRotation
+    {
+      double t0 = 0;                  ///< [s]
+      double t1 = 0;                  ///< [s]
+      mrpt::math::CMatrixDouble33 R;  ///< in the vehicle frame at `t0`
+    };
+    /// GyroRotationPrior::check_clock. Only used by the LiDAR worker, with
+    /// state_mtx_ held.
+    std::optional<GyroClockCheck> gyro_clock_check;
+    std::deque<ScanRotation> gyro_clock_pending;
+    std::optional<ScanRotation> gyro_clock_last_rotation;
 
     /// Parameters::adaptive_decimation: motion since the last processed scan.
     /// Only used by the LiDAR worker, with state_mtx_ held.
@@ -1753,10 +1919,14 @@ private:
     size_t registration_no_motion_model = 0;
     size_t registration_icp_rejected = 0;
     size_t registration_gate_rejected = 0;
+    size_t registration_gyro_rejected = 0;
     size_t motion_model_implausible = 0;
     size_t stall_recoveries = 0;
     /// Scans filtered again for leaving too few points (sparse_scan_refilter):
     size_t sparse_scan_refilters = 0;
+    /// Scans that an IMU de-skew method left as they were, since it could not
+    /// reconstruct the motion (see FilterDeskew::clouds_without_deskew()):
+    size_t scans_without_deskew = 0;
     /// Scans with per-point time outliers, and points removed for that:
     size_t point_time_outlier_scans = 0;
     size_t point_time_outlier_points = 0;
@@ -1779,8 +1949,8 @@ private:
     mp2p_icp_filters::GeneratorSet local_map_generators;
     mp2p_icp::metric_map_t::Ptr local_map = mp2p_icp::metric_map_t::Create();
     mp2p_icp_filters::FilterPipeline obs2map_merge;
-    /// Optional: `insert_observation_between_keyframes` (empty if not given).
-    mp2p_icp_filters::FilterPipeline obs2map_merge_between_keyframes;
+    /// Optional: `insert_observation_between_keyframes`, `..._2`, etc.
+    std::vector<mp2p_icp_filters::FilterPipeline> obs2map_merge_between_keyframes;
 
     /// Set to true whenever a preexisting map is loaded into local_map /
     /// reconstructed_simplemap, either at start-up (doPreloadLocalMap()) or
@@ -1802,9 +1972,9 @@ private:
     // setting their type in the ctor:
     std::optional<KeyframeDecider> kf_decider_local_map;
     std::optional<KeyframeDecider> kf_decider_simplemap;
-    /// Only with obs2map_merge_between_keyframes: every scan inserted by
-    /// either pipeline.
-    std::optional<KeyframeDecider> kf_decider_between_keyframes;
+    /// One per pipeline of obs2map_merge_between_keyframes: the keyframes and
+    /// the scans inserted by that pipeline.
+    std::vector<KeyframeDecider> kf_decider_between_keyframes;
 
     /// See check_for_removal_every_n
     uint32_t localmap_check_removal_counter = 0;
@@ -2262,6 +2432,8 @@ private:
     /// Copies of the scan thread filters (one per LiDAR sensor label), taken
     /// at each rebuild: old keyframes are checked against them, not learned.
     std::map<std::string, PointTimeOutlierFilter> point_time_filters;
+    /// The correction in use when the rebuild started.
+    RayCorrection ray_correction;
   };
   std::unique_ptr<RebuildPipelines> rebuild_pipelines_;
 
@@ -2392,6 +2564,23 @@ private:
   /// assumed still).
   void doGlobalSearchForInitialPose(
     const mp2p_icp::metric_map_t & observation, const mrpt::Clock::time_point & scan_ref_time);
+
+  /// global_search.after_gap: the time [s] since the last pose, if it is a gap
+  /// after which the pose of a scan has to be searched. Only meaningful for
+  /// scans without a motion model.
+  std::optional<double> gapToSearchAfter(double scanTime) const;
+
+  /// global_search.after_gap: whether this scan, the first one after a gap, has
+  /// too few points, so it is better to wait for the next one: a partial scan
+  /// may fit in many places. To be called for all the scans.
+  bool isPartialScanAfterGap(const mp2p_icp::metric_map_t & observation, bool afterGap);
+
+  /// global_search.after_gap: searches for the pose of a (filtered) scan in the
+  /// local map, `gap` seconds after the last pose. If it fits well nowhere,
+  /// that of the same motion as before the gap. Empty if there was no search.
+  std::optional<mrpt::math::TPose3D> searchPoseAfterGap(
+    const mp2p_icp::metric_map_t & observation, double scanTime, double gap);
+
   MapServer::ReturnStatus map_load_impl(const std::string & path);
   MapServer::ReturnStatus map_save_impl(const std::string & path);
 
@@ -2471,15 +2660,35 @@ private:
   /// with the IMU. Caller must hold state_mtx_.
   bool motionModelIsPlausible(double scanTime, double predictedSpeed);
 
-  /** Gyroscope attitude at `t` (MethodState::gyro_attitude), or nothing if the
-   * readings do not cover it. Caller holds imu_state_mtx_. */
-  std::optional<mrpt::math::CMatrixDouble33> gyroAttitudeAtLocked(double t) const;
+  /** Gyroscope attitude at `t`, or nothing if the readings do not cover it.
+   * Caller holds imu_state_mtx_. */
+  std::optional<mrpt::math::CMatrixDouble33> gyroAttitudeAtLocked(
+    double t, const std::deque<MethodState::GyroAttitude> & buf) const;
 
   /** Parameters::gyro_rotation_prior: sets the rotation of the ICP
    * initial guess and prior from the last registered pose and the gyroscope.
    * Returns false (and changes nothing) when the interval or the gyroscope
    * readings do not allow it. Caller holds state_mtx_. */
   bool applyGyroRotationPrior(ICP_Input & in, double scanTime);
+
+  /** Whether the gyroscope can be used in the ICP prior: WrongClock if it cannot
+   * (or Parameters::gyro_rotation_prior is disabled), Undecided if its clock is
+   * not checked yet. Caller holds state_mtx_. */
+  GyroClockCheck::Verdict gyroRotationPriorVerdict() const;
+
+  /** Whether the gyroscope rotation between two instants would change by more than
+   * `tolerance` [rad] if its clock had some delay, judging by its readings so far and
+   * by the last scan (or they do not cover it). Caller holds state_mtx_. */
+  bool gyroRotationDependsOnClock(double t0, double t1, double tolerance) const;
+
+  /** GyroRotationPrior::max_excess_rotation_deg: whether this new pose turns more
+   * than the gyroscope allows since the last registered one. False if its readings
+   * do not cover that interval. Caller holds state_mtx_. */
+  bool rotatesMoreThanGyroscope(const mrpt::poses::CPose3D & newPose, double scanTime) const;
+
+  /** GyroRotationPrior::check_clock: feeds the check with the rotation from the
+   * last registered pose to this new one. Caller holds state_mtx_. */
+  void updateGyroClockCheck(const mrpt::poses::CPose3D & newPose, double scanTime);
 
   /** Parameters::prior_cov_from_innovation: the information of the ICP prior
    * (solver tangent at `priorMean`) from the prior-free innovation statistics,
@@ -2493,13 +2702,15 @@ private:
   void updatePriorInnovationStats(
     const ICP_Input & in, const mp2p_icp::Results & icpResult, double scanTime);
 
-  /** Integrates one (bias corrected) gyroscope reading into
-   * MethodState::gyro_attitude. Caller holds imu_state_mtx_. */
-  void integrateGyroAttitude(const mrpt::obs::CObservationIMU & imu);
+  /** Integrates one gyroscope reading into a buffer of attitudes. Caller holds
+   * imu_state_mtx_. */
+  void integrateGyroAttitude(
+    const mrpt::obs::CObservationIMU & imu, std::deque<MethodState::GyroAttitude> & buf) const;
 
   /// Restarts the local map at the current pose and resets the state
   /// estimator, keeping the trajectory. Caller must hold state_mtx_.
   void recoverFromStall();
+  void restartLocalMapAtLastPose();
 
   /// Resets the state estimator's motion but keeps its frames (where the
   /// estimator overrides reset_motion(); otherwise, a full reset). Caller must
@@ -2513,6 +2724,11 @@ private:
 
   /// The plausibility check starts over: settling time, no previous speed.
   void restartPlausibilityCheck();
+
+  /// Creates, empty, the layers of `localmap_generator` that a loaded map does
+  /// not have (e.g. saved with another pipeline), except the first one, the
+  /// main map. Caller must hold state_mtx_.
+  void createMissingLocalMapLayers();
 
   /// Merges the observation layers into the local map with `pipeline`
   /// (obs2map_merge for a keyframe), creating it from the raw observations if
@@ -2745,6 +2961,11 @@ private:
   bool isPipelineUsingIMU() const;
   /// Same as isPipelineUsingIMU(), but assumes state_mtx_ is already held by the caller.
   bool isPipelineUsingIMU_locked() const;
+
+  /// Clouds that the de-skew filters of the scan pipelines have passed through
+  /// without de-skew so far (0 if mp2p_icp does not count them).
+  /// \pre state_mtx_ is held by the caller.
+  uint64_t cloudsWithoutDeskew_locked() const;
   bool localMapScansAreDeskewed_locked() const;
   void sendLidarScanToProcessQueue(const CObservation::ConstPtr & o);
 
@@ -2807,6 +3028,35 @@ private:
 
   /// The point cloud layers of `m`.
   static std::vector<mrpt::maps::CPointsMap *> pointCloudLayers(mp2p_icp::metric_map_t & m);
+
+  /** Applies a correction to the points of observation `o`, in `m`. */
+  static void applyRayCorrectionTo(
+    mp2p_icp::metric_map_t & m, const mrpt::obs::CObservation & o,
+    const RayCorrection & correction);
+
+  void initRayCorrection();
+
+  /** After a registered scan, if the ray correction is to be learned. With several
+   * LiDARs it is not: each one has its own error. Caller holds state_mtx_.
+   * \param deskewed Its points, if any. */
+  void updateRayCorrection(
+    const mrpt::obs::CSensoryFrame & sf, const mrpt::maps::CPointsMap::Ptr & deskewed,
+    const mrpt::Clock::time_point & scanTime);
+
+  /** Gives the registered pose of this scan to the meter of the bend, to adjust
+   * the size of the correction. Caller holds state_mtx_. */
+  void updateBend(const mrpt::obs::CSensoryFrame & sf, const mrpt::Clock::time_point & scanTime);
+
+  /** Sets the correction in use from what is learned. */
+  void setLearnedRayCorrection();
+
+  /** Gives a registered scan to the tracker of the ray errors, and takes its
+   * correction. Caller holds state_mtx_. */
+  void learnRayCorrection(
+    const mrpt::obs::CSensoryFrame & sf, const mrpt::maps::CPointsMap & deskewed,
+    const RayCorrection & appliedToThem, const mrpt::Clock::time_point & scanTime);
+
+  void logRayCorrectionTotals() const;
 
   mrpt::obs::CSensoryFrame collectRawObservations(const mrpt::obs::CObservation::ConstPtr & obs);
 

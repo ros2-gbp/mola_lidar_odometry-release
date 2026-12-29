@@ -47,8 +47,8 @@
 # A profile may also pick the odometry pipeline itself, by publishing
 # MOLA_ODOMETRY_PIPELINE_YAML the same way. Do that only where a dataset has a
 # measured reason to differ from the default, and state the evidence in the
-# profile: see profiles/oxford-spires.sh. A caller's exported PIPELINE_YAML
-# (the legacy name) counts as setting MOLA_ODOMETRY_PIPELINE_YAML first.
+# profile. A caller's exported PIPELINE_YAML (the legacy name) counts as
+# setting MOLA_ODOMETRY_PIPELINE_YAML first.
 
 # Absolute path of this library's directory, resolved through symlinks.
 MOLA_LO_LIB_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)
@@ -121,6 +121,40 @@ mola_lo_bag_slots() {
 
     printf -v "$var" '%s' "$value"
     export "${var?}"
+  done
+}
+
+# Selects the point map alone instead of the dual map of the default pipeline.
+# For LiDAR alone: without the gyroscope, the absolute error of the dual map is
+# larger on long drives, although its relative error is lower.
+mola_lo_use_point_map() {
+  if [ -z "${MOLA_ODOMETRY_PIPELINE_YAML:-}" ]; then
+    MOLA_ODOMETRY_PIPELINE_YAML="$MOLA_LO_PIPELINES_DIR/lidar3d-gicp.yaml"
+    # Not a choice of the caller either (see mola_lo_load_profile):
+    MOLA_LO_COPIED_PIPELINE_YAML=$MOLA_ODOMETRY_PIPELINE_YAML
+    export MOLA_ODOMETRY_PIPELINE_YAML
+  fi
+}
+
+# Gives the cells of the dual map more weight than the default pipeline does:
+# full weight for the cells without a plane, and a share that grows when few
+# points find a cell. More accurate in wide places. The default is lower because, on hand-held sensors that move fast
+# close to the surfaces, that weight can pull the registration off.
+mola_lo_use_strong_cells() {
+  mola_lo_profile_settings MOLA_CELLS_GAUSSIAN_WEIGHT=1 MOLA_CELLS_PAIRS_REF=3000
+}
+
+# Exports each VAR=value argument unless the caller set VAR. It is not a choice
+# of the caller either, so the next profile loaded in the same shell drops it.
+mola_lo_profile_settings() {
+  local setting
+  local var
+  for setting in "$@"; do
+    var=${setting%%=*}
+    if [ -z "${!var:-}" ]; then
+      export "${setting?}"
+      MOLA_LO_PROFILE_SETTINGS="${MOLA_LO_PROFILE_SETTINGS:-} $setting"
+    fi
   done
 }
 
@@ -265,6 +299,15 @@ mola_lo_load_profile() {
     unset MOLA_ODOMETRY_PIPELINE_YAML
   fi
   MOLA_LO_COPIED_PIPELINE_YAML=""
+  local setting
+  local var
+  for setting in ${MOLA_LO_PROFILE_SETTINGS:-}; do
+    var=${setting%%=*}
+    if [ "${!var:-}" = "${setting#*=}" ]; then
+      unset "$var"
+    fi
+  done
+  MOLA_LO_PROFILE_SETTINGS=""
   if [ -z "${MOLA_ODOMETRY_PIPELINE_YAML:-}" ]; then
     local legacy_pipeline
     legacy_pipeline=$(printenv PIPELINE_YAML || true)
@@ -280,6 +323,13 @@ mola_lo_load_profile() {
 
   if [ "$#" -eq 0 ] && [ "$MOLA_LO_PROFILE_NO_ARGS" -eq 0 ]; then
     mola_lo_profile_usage
+    if [ "${MOLA_LO_MODE:-}" = gui ]; then
+      echo ""
+      echo "Additional flags are passed to mola-cli, e.g. --offline-replay: every scan"
+      echo "is processed, in order, and the run is reproducible (same result as the"
+      echo "mola-lo-cli-* wrapper), never faster than the GUI's playback rate"
+      echo "(MOLA_TIME_WARP=0: as fast as possible)."
+    fi
     return 1
   fi
 
@@ -288,10 +338,46 @@ mola_lo_load_profile() {
   mola_lo_smoother_lidar_defaults
 }
 
-# Both exec helpers below default the pipeline YAML the same way every
-# wrapper used to, honoring PIPELINE_YAML for backwards compatibility.
+# The pipeline of both exec helpers below. mola_lo_load_profile has already
+# copied an exported PIPELINE_YAML, the legacy name, to the variable read here.
 mola_lo_pipeline_yaml() {
-  echo "${MOLA_ODOMETRY_PIPELINE_YAML:-${PIPELINE_YAML:-$MOLA_LO_PIPELINES_DIR/lidar3d-default.yaml}}"
+  echo "${MOLA_ODOMETRY_PIPELINE_YAML:-$MOLA_LO_PIPELINES_DIR/lidar3d-default.yaml}"
+}
+
+# True if mola-cli will run in offline replay mode, as it decides: the last
+# --offline-replay flag among the given arguments is true (a bare flag, or
+# --offline-replay=<value> unless CLI11 reads the value as false: a number not
+# above zero, or a false word), or MOLA_OFFLINE_REPLAY is set to a value
+# mola-cli reads as true: "true", or a nonzero integer.
+mola_lo_offline_replay_requested() {
+  local arg
+  local val
+  local flag=false
+  for arg in "$@"; do
+    case "$arg" in
+    --offline-replay) flag=true ;;
+    --offline-replay=*)
+      val=${arg#*=}
+      flag=true
+      if [[ $val =~ ^[+-]?[0-9]+$ ]]; then
+        if [[ ! $val =~ ^[+]?0*[1-9] ]]; then
+          flag=false
+        fi
+      else
+        case "${val,,}" in
+        false | off | no | disable | f | n | -) flag=false ;;
+        esac
+      fi
+      ;;
+    esac
+  done
+  if [ "$flag" = true ]; then
+    return 0
+  fi
+  case "${MOLA_OFFLINE_REPLAY:-}" in
+  true | TRUE | True) return 0 ;;
+  esac
+  [[ ${MOLA_OFFLINE_REPLAY:-} =~ ^[[:space:]]*[+-]?0*[1-9] ]]
 }
 
 # Online: mola-cli + the profile's launch YAML.
@@ -304,6 +390,19 @@ mola_lo_exec_gui() {
 
   MOLA_ODOMETRY_PIPELINE_YAML=$(mola_lo_pipeline_yaml)
   export MOLA_ODOMETRY_PIPELINE_YAML
+
+  # Offline replay (lossless, reproducible): the same defaults as
+  # mola-lidar-odometry-cli for the real-time behaviors that drop scans or make
+  # the run depend on timing, and rawlogs read whole, which that mode needs.
+  # The local map is still published, for the GUI. Exported values still win.
+  if mola_lo_offline_replay_requested "${MOLA_LO_EXTRA_ARGS[@]}" "$@"; then
+    : "${MOLA_ASYNC_BACKEND:=false}"
+    : "${MOLA_DROP_STALE_SCANS:=false}"
+    : "${MOLA_INCREMENTAL_MAP_ASYNC_REBUILD:=false}"
+    : "${MOLA_INPUT_RAWLOG_READ_ALL_FIRST:=true}"
+    export MOLA_ASYNC_BACKEND MOLA_DROP_STALE_SCANS MOLA_INCREMENTAL_MAP_ASYNC_REBUILD \
+      MOLA_INPUT_RAWLOG_READ_ALL_FIRST
+  fi
 
   exec mola-cli "$launch" "${MOLA_LO_EXTRA_ARGS[@]}" "$@"
 }
