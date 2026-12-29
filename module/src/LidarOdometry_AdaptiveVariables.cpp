@@ -214,11 +214,14 @@ void LidarOdometry::updatePipelineDynamicVariables(const mrpt::Clock::time_point
 
   state_.parameter_source.updateVariable("ICP_ITERATION", 0);
 
-  const auto ensureVarIsDefined = [&](const std::string & varName) {
+  const auto ensureVarIsDefined = [&](const std::string & varName, double value = 0) {
     if (!state_.parameter_source.hasVariable(varName)) {
-      state_.parameter_source.updateVariable(varName, 0);
+      state_.parameter_source.updateVariable(varName, value);
     }
   };
+
+  // Updated in preprocessScan(), once each scan is de-skewed:
+  ensureVarIsDefined("DESKEW_WITHOUT_IMU", 1);
 
   // For stats generation in CSV
   ensureVarIsDefined("icp_iterations");
@@ -290,6 +293,9 @@ void LidarOdometry::doUpdateAdaptiveThreshold()
 
 namespace
 {
+/// The quantile that observation_radius_outlier_ratio is relative to.
+constexpr double OUTLIER_QUANTILE = 0.999;
+
 /** Radius of the observation, as either the bounding-box max-norm (the
  * historical behavior, `quantile` = 1) or a quantile of the per-point norms.
  *
@@ -367,6 +373,13 @@ void LidarOdometry::doInitializeEstimatedObservationRadius(const mrpt::obs::CObs
                         *pts, params_.observation_radius_quantile,
                         params_.observation_radius_quantile_max_samples);
 
+  if (params_.observation_radius_outlier_ratio > 0) {
+    mrpt::keep_min(
+      radius, params_.observation_radius_outlier_ratio *
+                observationRadiusQuantile(
+                  *pts, OUTLIER_QUANTILE, params_.observation_radius_quantile_max_samples));
+  }
+
   // check for NaN, Infinities, etc.: See: https://github.com/MOLAorg/mola_lidar_odometry/issues/10
   if (!std::isnormal(radius)) {
     MRPT_LOG_WARN_STREAM(
@@ -392,7 +405,13 @@ bool LidarOdometry::doUpdateEstimatedObservationRadius(const mp2p_icp::metric_ma
     return false;  // doInitializeEstimatedObservationRadius() has not succeeded yet
   }
 
+  const auto & wanted = params_.observation_radius_layer;
+  const bool onlyWanted = !wanted.empty() && m.layers.count(wanted) != 0;
+
   for (const auto & [layerName, layer] : m.layers) {
+    if (onlyWanted && layerName != wanted) {
+      continue;
+    }
     auto pts = std::dynamic_pointer_cast<mrpt::maps::CPointsMap>(layer);
     if (!pts || pts->empty()) {
       continue;
@@ -414,6 +433,12 @@ bool LidarOdometry::doUpdateEstimatedObservationRadius(const mp2p_icp::metric_ma
                           *pts, params_.observation_radius_quantile,
                           params_.observation_radius_quantile_max_samples);
 
+    if (params_.observation_radius_outlier_ratio > 0) {
+      mrpt::keep_min(
+        radius, params_.observation_radius_outlier_ratio *
+                  observationRadiusQuantile(
+                    *pts, OUTLIER_QUANTILE, params_.observation_radius_quantile_max_samples));
+    }
     mrpt::keep_max(radius, params_.absolute_minimum_observation_radius);
 
     state_.instantaneous_observation_radius = radius;
