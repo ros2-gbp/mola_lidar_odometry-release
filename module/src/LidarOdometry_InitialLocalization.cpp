@@ -148,6 +148,7 @@ void LidarOdometry::handleInitialLocalizationDoInitFromPose(
   state_.prior_innovation_anchor = initPose;
   state_.prior_innovation_anchor_stamp.reset();
   state_.last_registered_lidar_pose = initPose.mean;
+  state_.last_registered_lidar_pose_stamp.reset();
   state_.initial_pose = initPose.mean;
 }
 
@@ -155,24 +156,28 @@ void LidarOdometry::handleInitialLocalization()
 {
   auto & il = params_.initial_localization;
 
+  const auto startAtFixedPose = [&]() {
+    mrpt::poses::CPose3DPDFGaussian initPose;
+    initPose.mean = mrpt::poses::CPose3D(il.fixed_initial_pose);
+    if (!il.initial_pose_cov) {
+      initPose.cov.setDiagonal(1e-12);
+    } else {
+      initPose.cov = *il.initial_pose_cov;
+    }
+
+    handleInitialLocalizationDoInitFromPose(initPose, true);
+    doRemoveCloudsWithDecay();
+
+    MRPT_LOG_INFO_STREAM("Initial re-localization done with pose: " << initPose.mean);
+
+    state_.initial_localization_done = true;
+  };
+
   switch (params_.initial_localization.method) {
       // FIXED POSE INITIALIZATION
       // ------------------------------
     case mola::InitLocalization::FixedPose: {
-      mrpt::poses::CPose3DPDFGaussian initPose;
-      initPose.mean = mrpt::poses::CPose3D(il.fixed_initial_pose);
-      if (!il.initial_pose_cov) {
-        initPose.cov.setDiagonal(1e-12);
-      } else {
-        initPose.cov = *il.initial_pose_cov;
-      }
-
-      handleInitialLocalizationDoInitFromPose(initPose, true);
-      doRemoveCloudsWithDecay();
-
-      MRPT_LOG_INFO_STREAM("Initial re-localization done with pose: " << initPose.mean);
-
-      state_.initial_localization_done = true;
+      startAtFixedPose();
     } break;
 
       // INITIALIZATION FROM STATE ESTIMATOR (GNSS, ETC.)
@@ -295,6 +300,16 @@ void LidarOdometry::handleInitialLocalization()
         }
         state_.imu_initializer.reset();  // no longer needed
 
+      } else if (const double waited = mrpt::system::timeDifference(
+                   *state_.first_ever_timestamp, *state_.last_obs_timestamp);
+                 il.imu_initial_calibration_no_imu_timeout > 0 && imuReadiness.samples == 0 &&
+                 pending_imu_.size() == 0 && waited > il.imu_initial_calibration_no_imu_timeout) {
+        MRPT_LOG_WARN_FMT(
+          "No IMU samples %.1f s after the first LiDAR scan: starting without the initial pitch & "
+          "roll from the IMU.",
+          waited);
+        startAtFixedPose();
+        state_.imu_initializer.reset();  // no longer needed
       } else {
         MRPT_LOG_THROTTLE_INFO_FMT(
           5.0,
@@ -657,8 +672,14 @@ void LidarOdometry::doGlobalSearchForInitialPose(
     // the map below the prior:
     const auto R = mrpt::poses::CPose3D::FromYawPitchRoll(0, p.pitch, p.roll).getRotationMatrix();
     const auto zScan = ground_height(observation, {0, 0}, gs.z_from_map_radius, R);
-    const auto zMap = ground_height(
-      *state_.local_map, {p.x, p.y}, gs.z_from_map_radius, mrpt::math::CMatrixDouble33::Identity());
+    // Some layers build their view as points on demand, also from the threads
+    // that show or publish the map:
+    const auto zMap = [&]() {
+      auto lckMapContents = mrpt::lockHelper(local_map_content_mtx_);
+      return ground_height(
+        *state_.local_map, {p.x, p.y}, gs.z_from_map_radius,
+        mrpt::math::CMatrixDouble33::Identity());
+    }();
     if (zScan && zMap) {
       lat.z = *zMap - *zScan;
       MRPT_LOG_DEBUG_FMT("Global search: z=%.2f from the map (prior z=%.2f)", lat.z, p.z);
