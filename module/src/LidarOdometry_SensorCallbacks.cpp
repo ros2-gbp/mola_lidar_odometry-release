@@ -55,6 +55,10 @@ namespace
 /// processed, since each scan consumes everything up to its own end of sweep.
 constexpr double kPendingImuMaxAge = 2.0;
 
+/// The same [s], after the first scan, if the pose is to be searched after a gap in the scans
+/// (global_search.after_gap): the gyroscope then tells the rotation over the gap.
+constexpr double kPendingImuMaxAgeInGap = 30.0;
+
 /// Increments a counter while alive.
 class LiveTaskToken
 {
@@ -590,7 +594,9 @@ void LidarOdometry::onIMUImpl(const CObservation::ConstPtr & o)
   bool stored = false;
   {
     auto lckImu = mrpt::lockHelper(imu_state_mtx_);
-    stored = pending_imu_.add(imuTim, imu, kPendingImuMaxAge);
+    const bool keepForGap =
+      params_.initial_localization.global_search.after_gap && pending_imu_.consumed_any();
+    stored = pending_imu_.add(imuTim, imu, keepForGap ? kPendingImuMaxAgeInGap : kPendingImuMaxAge);
 
     // Rate stats are pure instrumentation, so they are updated on arrival: they
     // must keep reporting a live IMU even while no scan is being processed.
@@ -741,6 +747,10 @@ void LidarOdometry::consumePendingImu(const double upToTime)
         sf.f = raw.sensorPose.rotateVector(f);
         sf.acc_bias = raw.sensorPose.rotateVector(accBias);
         buf.push_back(sf);
+        if (state_.ray_correction_sizer) {
+          const auto at = raw.sensorPose.translation();
+          state_.bend_meter.addSpecificForce(t, {sf.f.x, sf.f.y, sf.f.z}, {at.x, at.y, at.z});
+        }
         if (state_.initial_level_check) {
           state_.initial_level_check->add_specific_force(t, sf.f);
         }
@@ -751,9 +761,13 @@ void LidarOdometry::consumePendingImu(const double upToTime)
       }
     }
 
-    // 4) Gyroscope attitude, for the ICP rotation prior:
+    // 4) Gyroscope attitude, for the ICP rotation prior, and for the search after a gap:
     if (params_.gyro_rotation_prior.enabled) {
-      integrateGyroAttitude(imu);
+      integrateGyroAttitude(imu, state_.gyro_attitude);
+      if (params_.gyro_rotation_prior.check_clock) {
+        // Raw readings: their bias is constant, that of the source is not.
+        integrateGyroAttitude(raw, state_.raw_gyro_attitude);
+      }
     }
 
     // 4b) Rotation since the last processed scan, for adaptive decimation:
@@ -777,7 +791,8 @@ void LidarOdometry::consumePendingImu(const double upToTime)
   }
 }
 
-void LidarOdometry::integrateGyroAttitude(const mrpt::obs::CObservationIMU & imu)
+void LidarOdometry::integrateGyroAttitude(
+  const mrpt::obs::CObservationIMU & imu, std::deque<MethodState::GyroAttitude> & buf) const
 {
   using mrpt::obs::IMU_WX;
   using mrpt::obs::IMU_WY;
@@ -787,7 +802,6 @@ void LidarOdometry::integrateGyroAttitude(const mrpt::obs::CObservationIMU & imu
     return;
   }
   const auto & gp = params_.gyro_rotation_prior;
-  auto & buf = state_.gyro_attitude;
   const double t = mrpt::Clock::toDouble(imu.timestamp);
   if (!buf.empty() && t <= buf.back().stamp) {
     return;
@@ -815,7 +829,10 @@ void LidarOdometry::integrateGyroAttitude(const mrpt::obs::CObservationIMU & imu
   buf.push_back(s);
 
   // Keep the longest usable interval, plus margin:
-  const double maxAge = gp.max_interval + 1.0;
+  double maxAge = gp.max_interval + 1.0;
+  if (params_.initial_localization.global_search.after_gap) {
+    maxAge = std::max(maxAge, kPendingImuMaxAgeInGap);
+  }
   while (buf.front().stamp < t - maxAge) {
     buf.pop_front();
   }
